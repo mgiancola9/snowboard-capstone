@@ -30,13 +30,13 @@ const uint32_t REPORT_INTERVAL_US = 10000;  // 100 Hz
 
 // Serial Monitor mode: slower, readable "label:value" lines (also works in Tools > Serial Plotter).
 // Set READABLE = false and PRINT_EVERY = 1 for tools/live_imu.py, which expects full-rate CSV.
-const bool READABLE = true;
-const int PRINT_EVERY = 50;           // print 1 of every N samples: 50 -> 2 lines/s
+const bool READABLE = false;
+const int PRINT_EVERY = 1;            // print 1 of every N samples: 50 -> 2 lines/s
 int sampleCount = 0;
 
 // FSR402 pressure sensors: 3V3 -> FSR -> pin, and pin -> 10k -> GND. More force = higher mV.
 // ADC1 pins only (32-39), since ADC2 pins stop working once Bluetooth or Wi-Fi is on.
-const int FSR_PINS[] = {34};          // one sensor; use {34, 35} for two
+const int FSR_PINS[] = {34, 35};         // one sensor; use {34, 35} for two
 const int NUM_FSR = sizeof(FSR_PINS) / sizeof(FSR_PINS[0]);
 const int FSR_OVERSAMPLE = 8;         // average several readings to cut ADC noise
 

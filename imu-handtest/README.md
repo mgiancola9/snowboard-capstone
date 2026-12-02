@@ -11,7 +11,35 @@ Both print the same CSV columns at 100 Hz:
 `t_ms,roll,pitch,yaw,roll_acc,pitch_acc,ax,ay,az,gx,gy,gz` (degrees, m/s², deg/s),
 followed by one `pN_mv` column per FSR pressure sensor.
 
-## FSR402 pressure sensor wiring (both sketches)
+## FlexiForce A301-100 wiring (current bench setup, BNO085 sketch)
+
+The BNO085 sketch now defaults to two sensors (`FSR_PINS = {34, 35}`) and full-rate CSV
+(`READABLE = false`, `PRINT_EVERY = 1`) for `tools/live_imu.py`.
+
+```
+3V3 (+ rail) ──── A301 outer pin
+                  A301 centre pin     (leave empty)
+                  A301 outer pin ──┬──── GPIO34   (sensor 2: GPIO35, with its own R and C)
+                                   ├── 200 kΩ ──── GND (− rail)
+                                   └── 0.1 µF ──── GND (− rail)
+```
+
+- **Jumper the breadboard rails to the ESP32.** Run a jumper from ESP32 3V3 to the + rail and
+  from ESP32 GND to the − rail. If the resistor's rail isn't grounded, the pin floats and reads
+  mains hum (full-scale swings at ~40 Hz). Watch for split rails on long breadboards.
+- **Why 200 kΩ:** the A301 is several MΩ unloaded and hundreds of kΩ under light load. With
+  10 kΩ, light presses stay below the ESP32's ~142 mV ADC floor and read as nothing. 2.2 MΩ
+  responds but picks up heavy mains noise. With 200 kΩ, a firm finger press reaches ~2000 mV
+  and resting noise is about ±1 mV.
+- **Why 0.1 µF:** it filters out mains pickup and steadies the ADC sampling. With 200 kΩ it
+  cuts off at ~8 Hz, which is fine for bench tests. Use 47 nF (~17 Hz) before riding tests so
+  landing peaks aren't blunted.
+- Unloaded reads 142 mV, which is the ESP32 ADC floor, not 0. Sensor resistance ≈
+  200 kΩ × (3300 − mV) / mV.
+- Status (2026-11-27): sensor 1 is verified on GPIO34. Sensor 2 on GPIO35 still needs wiring
+  and a check. The scale sweep to confirm 15 kg (~150 N) stays under ~3000 mV is still to do.
+
+## FSR402 pressure sensor wiring (original setup, both sketches)
 
 ```
 3V3 ──── FSR leg A
