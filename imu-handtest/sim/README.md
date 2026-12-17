@@ -25,6 +25,9 @@ mkdir -p data
 Then:
 
 ```
+# The dashboard in your browser: settings, charts, live mode, log viewer (any OS)
+.venv/bin/python imu-handtest/sim/dashboard.py
+
 # Watch it live in the real plotter (one command; close the window to stop)
 .venv/bin/python imu-handtest/sim/fake_board.py --scenario ride --plot
 
@@ -34,6 +37,33 @@ Then:
 
 On Windows, use `.venv\Scripts\python` and the `--log` mode. The live modes need Linux, macOS
 or WSL. Python 3.11 or later is needed, to read `rig.toml`.
+
+## The dashboard
+
+`dashboard.py` starts a small server on your computer and opens http://127.0.0.1:8050 in your
+browser. It works on Mac, Windows and Linux and needs no internet (the chart library is in
+`dashboard/static`). Stop it with Ctrl+C in the terminal.
+
+**Simulate tab.** Settings on the left, charts on the right.
+- Pick a scenario and change the circuit (supply, pull-down, filter capacitor), each
+  pressure sensor (placement, load share, wiring fault, its own parts), the rider, the
+  scenario's shape, and under *Everything else* every other setting in `rig.toml`. The
+  charts redraw as you change things, and the summary table under them gives min, mean,
+  max and time at the ADC floor and ceiling per signal.
+- **Play live** streams it in real time like the board. Keys `0`–`9` set the label, space
+  clears it; **Record** then **Stop and save** downloads what was streamed, labels included.
+- **Download CSV** saves the run in the layout `live_imu.py --log` writes.
+- **Settings as TOML** gives your changes as a settings file, to use with `--config`.
+- Drag across a chart to zoom (all four follow), double-click to zoom out. Hover for values.
+
+**Log viewer tab.** Drop in any log: from the real rig (`live_imu.py --log`), the fake
+board, or the dashboard's downloads. It shows the same charts with the labelled stretches
+shaded, a summary (samples, length, rate, channels, labels, gaps, resets) and flags for
+common problems: a channel that never leaves the floor (no supply or not wired), a floating
+pin, readings stuck at the ceiling, lost samples, a board reset mid-log.
+
+Options: `--config my_rig.toml` (start from your settings), `--port 8060` (if 8050 is taken),
+`--no-browser`, and `--host 0.0.0.0` to let others on your network open it (off by default).
 
 ## Changing the rig
 
@@ -47,6 +77,7 @@ There are three ways, from quickest to most lasting:
    --set channel.0.pulldown_ohm=10e3       # a part on one channel only
    --set rider.mass_kg=60
    ```
+   Or change it in the dashboard and copy **Settings as TOML**.
 2. **Your own settings file:** put only what you change in it and pass `--config`.
    `examples/riding_rig.toml` shows one: four sensors, a 47 nF capacitor, one channel with a
    different resistor. Several `--config` files stack, last wins, and `--set` goes on top.
@@ -140,4 +171,5 @@ vibration; temperature drift; USB timing jitter.
 ```
 
 They check the format against the firmware's printf lines, the settings handling (overrides,
-typos, per-channel parts) and the physics against the README's numbers.
+typos, per-channel parts), the physics against the README's numbers, and the dashboard's
+server.

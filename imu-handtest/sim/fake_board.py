@@ -404,22 +404,43 @@ class Jump(Scenario):
 class Ride(Scenario):
     """Standing, carving, a jump, carving, stopped."""
     key = "ride"
+    BLEND_S = 1.0  # sections blend into each other over this long, so no step jumps
 
     def __init__(self, cfg, n, rng):
         super().__init__(cfg, n, rng)
         self.carve = Carve(cfg, n, rng)
         self.jump = Jump(cfg, n, rng)
 
+    def _stand(self, t):
+        return 0.0, 0.0, 0.0, 0.0, 0.0, self.feet(self.weight), ""
+
     def state(self, t):
         d = self.duration
         a, b, c, e = d * 5 / 70, d * 35 / 70, d * 43 / 70, d * 65 / 70
-        if t < a or t >= e:
-            return 0.0, 0.0, 0.0, 0.0, 0.0, self.feet(self.weight), ""
-        if t < b:
-            return self.carve.state(t - a)
-        if t < c:
-            return self.jump.state(t - b)
-        return self.carve.state(t - c)
+        parts = [(a, self._stand), (b, lambda u: self.carve.state(u - a)),
+                 (c, lambda u: self.jump.state(u - b)), (e, lambda u: self.carve.state(u - c)),
+                 (float("inf"), self._stand)]
+        i = next(k for k, (end, _) in enumerate(parts) if t < end)
+        cur = parts[i][1](t)
+        half = self.BLEND_S / 2
+        if i > 0 and t < parts[i - 1][0] + half:          # just after a boundary
+            w = _smoothstep((t - (parts[i - 1][0] - half)) / self.BLEND_S)
+            return _mix(parts[i - 1][1](t), cur, w)
+        if parts[i][0] - half <= t:                          # just before one
+            w = _smoothstep((t - (parts[i][0] - half)) / self.BLEND_S)
+            return _mix(cur, parts[i + 1][1](t), w)
+        return cur
+
+
+def _mix(s0, s1, w):
+    """Blend two scenario states: (1 - w) * s0 + w * s1."""
+    out = [a + (b - a) * w for a, b in zip(s0[:5], s1[:5])]
+    l0, l1 = s0[5], s1[5]
+    if isinstance(l0, dict):
+        loads = {k: (l0[k][0] + (l1[k][0] - l0[k][0]) * w, l0[k][1] + (l1[k][1] - l0[k][1]) * w) for k in l0}
+    else:
+        loads = [a + (b - a) * w for a, b in zip(l0, l1)]
+    return (*out, loads, s1[6] if w >= 0.5 else s0[6])
 
 
 SCENARIOS = {"still": Still, "tilt": Tilt, "scale-sweep": ScaleSweep,
