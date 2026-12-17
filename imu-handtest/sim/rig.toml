@@ -7,23 +7,34 @@
 #
 # Units are in the names: _ohm, _f (farads), _v, _mv, _n (newtons), _kg, _deg, _s,
 # _dps (deg/s), _ms2 (m/s²), _g. Numbers like 200e3 and 0.1e-6 are fine.
+#
+# Two hardware profiles:
+#   esp32  the breadboard bench rig (ESP32 + BNO085 + A301 dividers, USB serial). Its own
+#          settings are [board] rate/boot, [adc], [pcb], [[channel]] and [sensor].
+#   pcb    the PCB being ordered (STM32WB5MMG + BNO085 + A201 op-amp front end, Bluetooth).
+#          Its own settings are everything under [profile_pcb].
+# [imu] noise, [rider], [scenario.*] and [sensor_models] are shared. Values marked
+# PLACEHOLDER are guesses: replace them with measured or datasheet values.
+
+profile = "esp32"      # "esp32" or "pcb"; or run with --profile pcb
 
 [board]
 rate_hz = 100          # output rate; the firmware's REPORT_INTERVAL_US = 10000
 boot_ms = 1530         # millis() at the first sample after reset
 seed = 0               # random seed; same seed + same settings = same data
 
-[adc]                  # ESP32 ADC1 at 11 dB attenuation, read with analogReadMilliVolts
+[adc]                  # esp32 profile only. ESP32 ADC1 at 11 dB attenuation, read with analogReadMilliVolts
 floor_mv = 142         # lowest reading the ESP32 reports (not 0 V)
 ceiling_mv = 3155      # highest reading
 noise_mv = 0.7         # noise after the firmware's 8-sample average (README: ±1 mV at rest)
 
-[pcb]                  # pressure front end, the default for every channel below
+[pcb]                  # esp32 profile only: the BENCH RIG's divider front end (the name is kept
+                       # so older settings files still work; the PCB's parts are in [profile_pcb])
 vcc_v = 3.3            # supply across sensor + pull-down
 pulldown_ohm = 200e3   # pull-down resistor (README: 200 kΩ; the old FSR402 rig used 10e3)
 filter_cap_f = 0.1e-6  # pin-to-GND filter capacitor (README: 47e-9 for riding tests; 0 = none)
 
-# One [[channel]] per pressure sensor, in column order: the first is p0_mv, the next p1_mv.
+# esp32 profile only. One [[channel]] per pressure sensor, in column order: the first is p0_mv, the next p1_mv.
 # Add or remove blocks to change the sensor count (0 to 4), or use --fsr N to keep the first N.
 #
 #   placement   where the sensor sits, for the riding scenarios:
@@ -50,7 +61,7 @@ placement = "front-heel"
 load_share = 0.1
 fault = ""
 
-[sensor]               # Tekscan FlexiForce A301-100: conductance close to linear in force
+[sensor]               # esp32 profile only: Tekscan FlexiForce A301-100: conductance close to linear in force
 ref_force_n = 20.0             # at this force ...
 ref_resistance_ohm = 130e3     # ... the sensor measures this (fits README: firm press ≈ 2000 mV)
 open_resistance_ohm = 5e6      # unloaded
@@ -105,6 +116,128 @@ pop_s = 0.4
 air_s = 0.6
 landing_g = 4.0                # peak load at landing, in body weights
 landing_s = 0.25
+landing_shock_g = 0.0          # extra short acceleration spike at the board on landing (0 = none;
+                               # the pcb profile sets 12 in its override, so landings clip at 8 g)
+landing_shock_s = 0.02
 
 [scenario.ride]                # still, carve, jump, carve, still
 duration_s = 70.0
+
+[scenario.hard_snow_chatter]   # carving on hard, rough snow: high-frequency vibration on top
+duration_s = 40.0
+vib_accel_g = 1.5              # vibration amplitude at the board, PLACEHOLDER (measure on snow)
+vib_gyro_dps = 40.0            # PLACEHOLDER
+vib_load_share = 0.25          # pressure modulation, share of the load, PLACEHOLDER
+band_low_hz = 20.0             # vibration band, PLACEHOLDER. Content above half the sample
+band_high_hz = 180.0           # rate aliases into the data, as it would on the real board
+
+# ---- Sensor models (shared) --------------------------------------------------------------
+# Conductance close to linear in force: 1/R = k * F, plus creep under a steady load.
+# points_csv: measured (load, resistance) points; when set, k is fitted from them and the
+# k above is ignored. Columns: load_n (or load_kg) and resistance_ohm. Check a fit with
+#   python imu-handtest/sim/fake_board.py --fit-sensor points.csv
+
+[sensor_models.a301]           # FlexiForce A301-100 (the bench rig's sensor)
+k_siemens_per_n = 3.846e-7     # = 1 / (130 kΩ x 20 N), the esp32 [sensor] fit (README: press ≈ 2000 mV)
+open_resistance_ohm = 5e6      # unloaded, A301 datasheet: > 5 MΩ
+max_force_n = 445.0            # rated range, 100 lb
+creep_per_decade = 0.0         # datasheet: under 5 % per log time
+points_csv = ""
+
+[sensor_models.a201]           # FlexiForce A201-100 (100 lb), the PCB's sensor (pcb profile default)
+k_siemens_per_n = 9.0e-8       # PLACEHOLDER: about 25 kΩ at 445 N. Fit from bench points (points_csv)
+open_resistance_ohm = 5e6      # unloaded; A201 datasheet: > 5 MΩ (check)
+max_force_n = 445.0            # rated range, 100 lb
+creep_per_decade = 0.03        # PLACEHOLDER; datasheet: drift under 5 % per log time
+points_csv = ""
+
+# ---- Profile "pcb": the PCB being ordered ------------------------------------------------
+# Facts from the schematic unless marked PLACEHOLDER or PROVISIONAL.
+
+[profile_pcb]
+sensor_model = "a201"          # a key of [sensor_models]
+boot_ms = 0                    # HAL tick at the first sample after reset, PLACEHOLDER (firmware not written)
+
+# Two pressure channels, in column order. Forefoot sits toward the toe edge, heel toward the
+# heel edge, so the riding scenarios load them as front-toe / front-heel.
+#   rf_ohm      feedback resistor (R3 forefoot, R4 heel); 100 kΩ until bench testing re-chooses it
+#   load_share  share of that spot's load the sensor carries, PLACEHOLDER (depends on mounting)
+#   fault       "" (none), "unplugged" (open sensor or cable: reads VBIAS) or "short" (top rail)
+[[profile_pcb.channel]]
+name = "forefoot"
+pin = "PA0"
+placement = "front-toe"
+load_share = 0.1
+fault = ""
+rf_ohm = 100e3
+
+[[profile_pcb.channel]]
+name = "heel"
+pin = "PA1"
+placement = "front-heel"
+load_share = 0.1
+fault = ""
+rf_ohm = 100e3
+
+[profile_pcb.bias]             # VBIAS divider, buffered by an op-amp
+vdd_v = 3.3
+r_top_ohm = 56e3               # schematic: 56 kΩ to 3V3
+r_bottom_ohm = 10e3            # schematic: 10 kΩ to GND  -> VBIAS = 0.5 V
+
+[profile_pcb.opamp]            # TLV9004 inverting stage referenced to VBIAS: Vout = VBIAS (1 + Rf / Rsensor)
+cf_f = 47e-12                  # schematic: 47 pF across Rf (pole ≈ 34 kHz at 100 kΩ)
+rail_low_v = 0.0               # op-amp supply rails
+rail_high_v = 3.3
+headroom_low_v = 0.02          # PLACEHOLDER: output swing to the rails; check the TLV9004 datasheet
+headroom_high_v = 0.02         # PLACEHOLDER: same
+
+[profile_pcb.adc_filter]       # RC between op-amp output and ADC pin
+r_ohm = 1e3                    # schematic: 1 kΩ
+c_f = 100e-9                   # schematic: 100 nF  -> corner ≈ 1.6 kHz
+
+[profile_pcb.adc]              # STM32WB 12-bit ADC, reference VDDA
+bits = 12
+vref_v = 3.3                   # VDDA = 3.3 V: 0..4095 counts for 0..3.3 V
+noise_counts = 1.5             # PLACEHOLDER: rms noise; measure on the board
+
+[profile_pcb.imu]              # BNO085 on SPI (INT, RST, WAKE wired), mounted on the binding
+report_rate_hz = 100           # sample and packet rate
+accel_range_g = 8.0            # BNO085 accelerometer full scale: readings clip here
+gyro_range_dps = 2000.0        # BNO085 gyro full scale
+binding_angle_deg = 15.0       # PLACEHOLDER: binding angle; the IMU axes are the binding's,
+                               # rotated about the board's vertical axis by this much
+output_quaternion = false      # also write qw, qx, qy, qz columns (always in the packet)
+
+[profile_pcb.ble]              # stand-in for the Bluetooth link to the phone
+connection_interval_ms = 15.0  # PLACEHOLDER: negotiated with the phone (7.5 ms .. 4 s)
+notifications_per_interval = 4 # PLACEHOLDER: depends on the phone's radio
+payload_bytes = 244            # notification payload: 244 needs an MTU of 247; the default MTU gives 20
+loss_rate = 0.0                # share of notifications lost (0 to 1)
+disconnect_mean_interval_s = 0.0   # random disconnects, mean time between them (0 = never)
+disconnects_at_s = []          # disconnects at fixed times, for repeatable tests
+reconnect_s = 1.5              # PLACEHOLDER: time to reconnect after a drop
+latency_ms = 0.0               # added delivery delay
+latency_jitter_ms = 0.0        # plus a random 0..this
+port = 8765                    # TCP port of the stand-in link (fake_board.py --ble)
+tx_buffer_samples = 256        # PLACEHOLDER: firmware send buffer; the oldest samples drop when full
+
+[profile_pcb.reset]            # module resets: the stream stops, then restarts with a new session
+module_resets_at_s = []        # resets at these times (brown-out, watchdog...)
+button_presses_at_s = []       # reset button (NRST) presses; same effect, logged as button
+outage_s = 1.5                 # PLACEHOLDER: boot + reconnect time before data flows again
+
+[profile_pcb.leds]             # PROVISIONAL behaviour (firmware not written)
+blink_hz = 1.0                 # green (PB5) blinks while not connected, solid while streaming
+red_after_boot_s = 1.0         # red (PB7) lights this long after each boot ...
+short_detect_s = 0.5           # ... and while a channel sits at the top rail this long (a short)
+short_margin_counts = 25       # "at the top rail" = within this many counts of it (~20 mV; ADC noise is ~1.5)
+
+[profile_pcb.temperature]      # cold drift of the sensors
+temp_c = 20.0                  # temperature of the run
+ref_c = 20.0                   # temperature the sensor model is fitted at
+sensitivity_per_c = 0.0065     # PLACEHOLDER: change in k per °C (A201 datasheet: up to 0.36 %/°F; check)
+offset_siemens_per_c = -2e-9   # PLACEHOLDER: zero-load conductance shift per °C
+
+[profile_pcb.override]         # shared settings that differ on the pcb profile (same layout as above)
+[profile_pcb.override.scenario.jump]
+landing_shock_g = 12.0         # PLACEHOLDER: shock at the binding on landing; clips at 8 g

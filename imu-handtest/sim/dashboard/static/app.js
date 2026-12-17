@@ -18,6 +18,10 @@ const css = (name) => getComputedStyle(document.documentElement).getPropertyValu
 const IMU = ["t_ms", "roll", "pitch", "yaw", "roll_acc", "pitch_acc", "ax", "ay", "az", "gx", "gy", "gz"];
 const G = 9.80665;
 const LIVE_WINDOW_S = 10;
+// PCB scale when a log doesn't say (rig.toml defaults: 12-bit ADC, 3.3 V, VBIAS 0.5 V)
+const PCB_DEFAULT = { full_counts: 4095, vref_v: 3.3, vbias_v: 0.5, vbias_counts: 620, top_counts: 4070,
+  accel_max: 8 * 9.80665, gyro_max: 2000 };
+const VBIAS_BAND = 15;   // counts either side of VBIAS that count as "at VBIAS"
 
 // ---------------------------------------------------------------------------------
 // Units
@@ -40,10 +44,11 @@ function cutoffHz(r, c) { return c ? 1 / (2 * Math.PI * r * c) : Infinity; }
 // ---------------------------------------------------------------------------------
 function columnsFromLines(header, lines, labels) {
   const cols = header.map(() => []);
+  const text = header.map((h) => h === "event");
   for (const line of lines) {
     const p = line.split(",");
     if (p.length !== header.length) continue;
-    for (let i = 0; i < p.length; i++) cols[i].push(+p[i]);
+    for (let i = 0; i < p.length; i++) cols[i].push(text[i] ? p[i] : +p[i]);
   }
   return { header, cols, labels: labels || [] };
 }
@@ -51,19 +56,27 @@ function columnsFromLines(header, lines, labels) {
 // The arrays the charts need, from columns by name
 function chartData(d, tStart) {
   const ix = (name) => d.header.indexOf(name);
-  const t = d.cols[ix("t_ms")];
+  // PCB rows carry rx_s (receive time, s): t_ms restarts at every boot
+  const rx = ix("rx_s") >= 0;
+  const t = d.cols[ix(rx ? "rx_s" : "t_ms")];
   const t0 = tStart ?? (t.length ? t[0] : 0);
-  const x = t.map((v) => (v - t0) / 1000);
+  const x = t.map((v) => (v - t0) / (rx ? 1 : 1000));
   const col = (n) => (ix(n) >= 0 ? d.cols[ix(n)] : x.map(() => null));
   const ax = col("ax"), ay = col("ay"), az = col("az");
   const amag = ax.map((v, i) => Math.hypot(v, ay[i], az[i]));
-  const pcols = d.header.filter((h) => /^p\d+_mv$/.test(h));
+  const pcols = d.header.filter((h) => /^p\d+_(mv|counts)$/.test(h));
+  const pcb = pcols.some((h) => h.endsWith("_counts")) || ix("seq") >= 0;
+  const events = [];
+  if (ix("event") >= 0) d.cols[ix("event")].forEach((e, i) => e && events.push([x[i], e, i]));
   return {
-    x, t0,
-    angles: [col("roll"), col("pitch"), col("yaw"), col("roll_acc"), col("pitch_acc")],
-    pressure: pcols.map(col), pnames: pcols.map((h) => h.replace("_mv", "")),
+    x, t0, pcb, events,
+    angles: pcb ? [col("roll"), col("pitch"), col("yaw")]
+      : [col("roll"), col("pitch"), col("yaw"), col("roll_acc"), col("pitch_acc")],
+    pressure: pcols.map(col), pnames: pcols.map((h) => h.replace(/_(mv|counts)$/, "")),
     gyro: [col("gx"), col("gy"), col("gz")],
     accel: [ax, ay, az, amag],
+    leds: [col("led_green"), col("led_red")],
+    session: col("session"), seq: col("seq"), tms: col("t_ms"),
     labels: d.labels,
   };
 }
@@ -88,17 +101,24 @@ class ChartSet {
     const s = [css("--series-1"), css("--series-2"), css("--series-3"), css("--series-4")];
     const n = css("--neutral-series");
     const names = this.opts.names || cd.pnames;
+    const P = this.opts.pcb || PCB_DEFAULT;
+    const angleSeries = [{ label: "roll", stroke: s[0] }, { label: "pitch", stroke: s[1] }, { label: "yaw", stroke: s[2] }];
+    if (!cd.pcb) angleSeries.push(
+      { label: "roll (accel only)", stroke: s[0], dash: [4, 4], width: 1 },
+      { label: "pitch (accel only)", stroke: s[1], dash: [4, 4], width: 1 });
+    const pseries = cd.pressure.map((_, i) => ({ label: names[i] || cd.pnames[i], stroke: s[i % 4] }));
+    const pressure = cd.pcb
+      ? { title: "Pressure", unit: "ADC counts", data: cd.pressure, refs: [P.vbias_counts, P.top_counts],
+          range: [0, P.full_counts], labels: true, series: pseries,
+          fmt: (v) => `${v.toFixed(0)} (${(v / P.full_counts * P.vref_v).toFixed(3)} V)` }
+      : { title: "Pressure", unit: "mV", data: cd.pressure, refs: [this.opts.floor, this.opts.ceiling],
+          range: [0, 3300], labels: true, series: pseries, fmt: (v) => v.toFixed(0) };
     return [
-      { title: "Board angle", unit: "°", data: cd.angles, series: [
-        { label: "roll", stroke: s[0] }, { label: "pitch", stroke: s[1] }, { label: "yaw", stroke: s[2] },
-        { label: "roll (accel only)", stroke: s[0], dash: [4, 4], width: 1 },
-        { label: "pitch (accel only)", stroke: s[1], dash: [4, 4], width: 1 }] },
-      { title: "Pressure", unit: "mV", data: cd.pressure, refs: [this.opts.floor, this.opts.ceiling],
-        range: [0, 3300], labels: true,
-        series: cd.pressure.map((_, i) => ({ label: names[i] || cd.pnames[i], stroke: s[i % 4] })) },
-      { title: "Rotation rate", unit: "°/s", data: cd.gyro, series: [
+      { title: "Board angle", unit: "°", data: cd.angles, series: angleSeries },
+      pressure,
+      { title: "Rotation rate", unit: "°/s", data: cd.gyro, refs: cd.pcb ? [P.gyro_max, -P.gyro_max] : [], series: [
         { label: "gx", stroke: s[0] }, { label: "gy", stroke: s[1] }, { label: "gz", stroke: s[2] }] },
-      { title: "Acceleration", unit: "m/s²", data: cd.accel, refs: [G], series: [
+      { title: "Acceleration", unit: "m/s²", data: cd.accel, refs: cd.pcb ? [G, P.accel_max, -P.accel_max] : [G], series: [
         { label: "ax", stroke: s[0] }, { label: "ay", stroke: s[1] }, { label: "az", stroke: s[2] },
         { label: "|a|", stroke: n, width: 1 }] },
     ];
@@ -120,7 +140,7 @@ class ChartSet {
         scales: { x: { time: false }, y: def.range ? { range: (u, lo, hi) => [Math.min(def.range[0], lo), Math.max(def.range[1], hi)] } : {} },
         series: [{ label: "t", value: (u, v) => (v == null ? "–" : v.toFixed(2) + " s") },
           ...def.series.map((s) => ({ ...s, width: s.width || 1.5, points: { show: false },
-            value: (u, v) => (v == null ? "–" : v.toFixed(def.unit === "mV" ? 0 : 2)) }))],
+            value: (u, v) => (v == null ? "–" : def.fmt ? def.fmt(v) : v.toFixed(2)) }))],
         axes: [
           { stroke: text, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1 }, values: (u, vals) => vals.map((v) => v + " s") },
           { stroke: text, grid: { stroke: grid, width: 1 }, ticks: { stroke: grid, width: 1 }, size: 52 },
@@ -158,8 +178,16 @@ class ChartSet {
               if (y < bbox.top || y > bbox.top + bbox.height) continue;
               ctx.beginPath(); ctx.moveTo(bbox.left, y); ctx.lineTo(bbox.left + bbox.width, y); ctx.stroke();
             }
+            // PCB events (boots, reconnects, lost samples): a mark at each
+            for (const [ex, text] of (this.last && this.last.events) || []) {
+              if (/^\d+ samples lost$/.test(text)) continue;   // gaps only in the list; marks would crowd the chart
+              const xp = u.valToPos(ex, "x", true);
+              if (xp < bbox.left || xp > bbox.left + bbox.width) continue;
+              ctx.beginPath(); ctx.moveTo(xp, bbox.top); ctx.lineTo(xp, bbox.top + bbox.height); ctx.stroke();
+            }
             ctx.restore();
           }],
+          setCursor: [(u) => this.opts.onCursor && this.opts.onCursor(u.cursor.idx)],
           setScale: [(u, key) => {
             if (key !== "x" || syncing.on) return;
             syncing.on = true;
@@ -173,7 +201,7 @@ class ChartSet {
   }
 
   set(cd, keepZoom = false) {
-    const shape = (c) => `${c.pressure.length}|${(this.opts.names || c.pnames).join()}`;
+    const shape = (c) => `${c.pcb}|${c.pressure.length}|${(this.opts.names || c.pnames).join()}|${JSON.stringify(this.opts.pcb || "")}`;
     const rebuild = !this.plots.length || !this.last || shape(cd) !== shape(this.last) || this.dirty;
     this.last = cd;
     if (rebuild) { this.dirty = false; this.build(cd); return; }
@@ -199,6 +227,13 @@ function statsTable(table, cd, opts = {}) {
   };
   const names = opts.names || cd.pnames;
   cd.pressure.forEach((p, i) => {
+    if (cd.pcb) {
+      const P = opts.pcb || PCB_DEFAULT, n = Math.max(1, p.length);
+      const atBias = p.filter((v) => Math.abs(v - P.vbias_counts) <= VBIAS_BAND).length / n;
+      const atTop = p.filter((v) => v >= P.top_counts - 25).length / n;
+      return stat(names[i] || cd.pnames[i], p, "counts", 0,
+        `${(atBias * 100).toFixed(0)}% at VBIAS, ${(atTop * 100).toFixed(0)}% at top rail`);
+    }
     const floor = opts.floor ?? 142, ceil = opts.ceiling ?? 3155;
     const atFloor = p.filter((v) => v <= floor).length / Math.max(1, p.length);
     const atCeil = p.filter((v) => v >= ceil).length / Math.max(1, p.length);
@@ -222,7 +257,7 @@ const sim = {
   timer: null, req: 0,
 };
 
-const scenarioKey = (s) => s.replace("-", "_");
+const scenarioKey = (s) => s.replaceAll("-", "_");
 
 function setPath(obj, path, value) {
   let o = obj;
@@ -280,14 +315,18 @@ function genericFields(sectionPath, obj, skip = []) {
     if (skip.includes(k) || typeof v === "object" && !Array.isArray(v)) continue;
     const path = [...sectionPath, k];
     if (Array.isArray(v)) {
-      const inp = el("input", { type: "text", value: v.join(", ") });
+      const inp = el("input", { type: "text", value: v.join(", "), placeholder: "none (e.g. 5, 12.5)" });
       inp.addEventListener("input", () => {
         const arr = inp.value.split(",").map((s) => parseFloat(s)).filter(Number.isFinite);
-        if (arr.length) { setPath(sim.settings, path, arr); changed(); }
+        setPath(sim.settings, path, arr); changed();
       });
       out.push(el("div", { class: "field" }, el("label", {}, k), inp));
     } else if (typeof v === "number") {
       out.push(numberField({ label: k, path }));
+    } else if (typeof v === "boolean") {
+      const box = el("input", { type: "checkbox", checked: v });
+      box.addEventListener("change", () => { setPath(sim.settings, path, box.checked); changed(); });
+      out.push(el("label", { class: "check" }, box, k));
     } else {
       const inp = el("input", { type: "text", value: v });
       inp.addEventListener("input", () => { setPath(sim.settings, path, inp.value); changed(); });
@@ -331,17 +370,90 @@ function channelCard(i) {
   return card;
 }
 
-function renderSettings() {
-  const S = sim.settings, D = sim.defaults;
-  const aside = $("#settings");
-  aside.innerHTML = "";
-  const sc = scenarioKey(sim.scenario);
+// Nested tables (sensor_models, profile_pcb.override) as folded groups of plain fields
+function nestedDetails(path, obj, title) {
+  const kids = [...genericFields(path, obj)];
+  for (const [k, v] of Object.entries(obj)) {
+    if (v && typeof v === "object" && !Array.isArray(v)) kids.push(nestedDetails([...path, k], v, k));
+  }
+  return el("details", { style: path.length > 1 ? "margin-left:10px" : null }, el("summary", {}, title), ...kids);
+}
 
-  const dur = el("input", { type: "number", min: 0.1, max: D.max_seconds, step: "any", placeholder: S.scenario[sc].duration_s, value: sim.duration });
-  dur.addEventListener("input", () => { sim.duration = dur.value; changed(); });
-  const seed = el("input", { type: "number", step: 1, placeholder: S.board.seed, value: sim.seed });
-  seed.addEventListener("input", () => { sim.seed = seed.value; changed(); });
+const hintEl = (text) => el("div", { class: "hint", style: "color:var(--text-secondary);font-size:12px;margin:-2px 0 6px" }, text);
 
+// ---- PCB profile: front end, sensors, IMU, Bluetooth, resets ----
+function pcbChannelCard(i) {
+  const P = sim.settings.profile_pcb, ch = P.channel[i], D = sim.defaults;
+  const color = css(`--series-${(i % 4) + 1}`);
+  const name = el("input", { type: "text", value: ch.name ?? `p${i}` });
+  name.addEventListener("input", () => { ch.name = name.value; changed(); });
+  const gain = () => {
+    const vb = pcbVbias();
+    return `Full scale (top rail) at Rsensor ≈ ${fmtOhm(ch.rf_ohm * vb / Math.max(1e-6, (P.opamp.rail_high_v - P.opamp.headroom_high_v) - vb))}`;
+  };
+  const gainHint = hintEl(gain());
+  const remove = el("button", { class: "link", onclick: () => { P.channel.splice(i, 1); renderSettings(); changed(); } }, "Remove");
+  return el("div", { class: "channel" },
+    el("div", { class: "channel-head" }, el("span", { class: "swatch", style: `background:${color}` }),
+      el("strong", {}, `${ch.pin || "p" + i}`), name, remove),
+    selectField("Placement", D.placements.map((p) => [p, p]), ch.placement ?? "none", (v) => { ch.placement = v; changed(); }),
+    numberField({ label: "Load share", path: ["profile_pcb", "channel", i, "load_share"], min: 0, max: 1, step: 0.01,
+      hint: "share of that spot's load the sensor carries" }),
+    numberField({ label: `Feedback resistor Rf (${i === 0 ? "R3" : i === 1 ? "R4" : "Rf"})`, path: ["profile_pcb", "channel", i, "rf_ohm"],
+      min: 1e3, max: 1e7, log: true, fmt: fmtOhm, onAfter: () => (gainHint.textContent = gain()) }),
+    gainHint,
+    selectField("Fault", D.pcb_faults.map((f) => [f, f || "none"]), ch.fault ?? "", (v) => { ch.fault = v; changed(); }));
+}
+
+function pcbVbias() {
+  const b = sim.settings.profile_pcb.bias;
+  return b.vdd_v * b.r_bottom_ohm / (b.r_top_ohm + b.r_bottom_ohm);
+}
+
+function pcbSections() {
+  const S = sim.settings, P = S.profile_pcb;
+  const vbText = () => `VBIAS = ${pcbVbias().toFixed(3)} V (${Math.round(pcbVbias() / P.adc.vref_v * ((1 << P.adc.bits) - 1))} counts): what an unplugged sensor reads`;
+  const vb = hintEl(vbText());
+  const upd = () => (vb.textContent = vbText());
+  const filt = () => `ADC filter corner ≈ ${cutoffHz(P.adc_filter.r_ohm, P.adc_filter.c_f).toFixed(0)} Hz`;
+  const filtHint = hintEl(filt());
+  return [
+    el("h2", {}, "Pressure front end"),
+    numberField({ label: "Bias divider top", path: ["profile_pcb", "bias", "r_top_ohm"], min: 1e3, max: 1e6, log: true, fmt: fmtOhm, onAfter: upd }),
+    numberField({ label: "Bias divider bottom", path: ["profile_pcb", "bias", "r_bottom_ohm"], min: 1e3, max: 1e6, log: true, fmt: fmtOhm, onAfter: upd }),
+    numberField({ label: "Supply (VDD)", path: ["profile_pcb", "bias", "vdd_v"], unit: "V", min: 1.8, max: 3.6, step: 0.05, onAfter: upd }),
+    vb,
+    numberField({ label: "Op-amp feedback capacitor Cf", path: ["profile_pcb", "opamp", "cf_f"], min: 1e-12, max: 1e-8, log: true, fmt: fmtFarad }),
+    numberField({ label: "Output headroom to top rail (PLACEHOLDER)", path: ["profile_pcb", "opamp", "headroom_high_v"], unit: "V", min: 0, max: 0.5, step: 0.005 }),
+    numberField({ label: "Output headroom to ground (PLACEHOLDER)", path: ["profile_pcb", "opamp", "headroom_low_v"], unit: "V", min: 0, max: 0.5, step: 0.005 }),
+    numberField({ label: "ADC filter resistor", path: ["profile_pcb", "adc_filter", "r_ohm"], min: 10, max: 1e5, log: true, fmt: fmtOhm, onAfter: () => (filtHint.textContent = filt()) }),
+    numberField({ label: "ADC filter capacitor", path: ["profile_pcb", "adc_filter", "c_f"], min: 1e-10, max: 1e-5, log: true, fmt: fmtFarad, onAfter: () => (filtHint.textContent = filt()) }),
+    filtHint,
+    numberField({ label: "ADC noise (PLACEHOLDER)", path: ["profile_pcb", "adc", "noise_counts"], unit: "counts rms", min: 0, max: 20, step: 0.1 }),
+    selectField("Sensor model", Object.keys(S.sensor_models).map((k) => [k, k]), P.sensor_model, (v) => { P.sensor_model = v; changed(); }),
+    numberField({ label: "Temperature", path: ["profile_pcb", "temperature", "temp_c"], unit: "°C", min: -30, max: 30, step: 1,
+      hint: "cold drift; coefficients are PLACEHOLDERs (Everything else → temperature)" }),
+
+    el("h2", {}, `Pressure sensors (${P.channel.length} of 2)`),
+    ...P.channel.map((_, i) => pcbChannelCard(i)),
+    el("button", { class: "btn", disabled: P.channel.length >= 2, onclick: () => {
+      const n = P.channel.length;
+      P.channel.push({ name: n ? "heel" : "forefoot", pin: n ? "PA1" : "PA0", placement: n ? "front-heel" : "front-toe", load_share: 0.1, fault: "", rf_ohm: 100e3 });
+      renderSettings(); changed();
+    } }, "Add a sensor"),
+
+    el("h2", {}, "IMU (BNO085)"),
+    ...genericFields(["profile_pcb", "imu"], P.imu),
+    el("h2", {}, "Bluetooth link"),
+    hintEl("A stand-in for the phone link: packets per connection event, loss, drops, latency."),
+    ...genericFields(["profile_pcb", "ble"], P.ble, ["port"]),
+    el("h2", {}, "Resets"),
+    ...genericFields(["profile_pcb", "reset"], P.reset),
+  ];
+}
+
+function esp32Sections() {
+  const S = sim.settings;
   const capNone = el("input", { type: "checkbox", checked: !S.pcb.filter_cap_f });
   const capField = numberField({ label: "Filter capacitor", path: ["pcb", "filter_cap_f"], min: 1e-9, max: 1e-5, log: true, fmt: fmtFarad,
     onAfter: () => { capNone.checked = !S.pcb.filter_cap_f; cut.textContent = cutText(); } });
@@ -351,14 +463,7 @@ function renderSettings() {
     S.pcb.filter_cap_f = capNone.checked ? 0 : 1e-7;
     renderSettings(); changed();
   });
-
-  aside.append(
-    el("h2", {}, "Scenario"),
-    selectField("Scenario", Object.keys(D.scenarios).map((k) => [k, k]), sim.scenario, (v) => { sim.scenario = v; renderSettings(); changed(); }),
-    el("div", { class: "hint", style: "color:var(--text-secondary);font-size:12px;margin:-2px 0 6px" }, D.scenarios[sim.scenario]),
-    el("div", { class: "field" }, el("label", {}, "Duration (s)"), dur),
-    el("div", { class: "field" }, el("label", {}, "Seed"), seed),
-
+  return [
     el("h2", {}, "Circuit"),
     numberField({ label: "Supply", path: ["pcb", "vcc_v"], unit: "V", min: 1.8, max: 5, step: 0.05 }),
     numberField({ label: "Pull-down resistor", path: ["pcb", "pulldown_ohm"], min: 1e3, max: 1e7, log: true, fmt: fmtOhm,
@@ -374,6 +479,36 @@ function renderSettings() {
       S.channel.push({ name: `p${n}`, pin: 0, placement: ["front-toe", "front-heel", "rear-toe", "rear-heel"][n] || "none", load_share: 0.1, fault: "" });
       renderSettings(); changed();
     } }, "Add a sensor"),
+  ];
+}
+
+function renderSettings() {
+  const S = sim.settings, D = sim.defaults;
+  const aside = $("#settings");
+  aside.innerHTML = "";
+  const sc = scenarioKey(sim.scenario);
+  const pcbOn = S.profile === "pcb";
+
+  const dur = el("input", { type: "number", min: 0.1, max: D.max_seconds, step: "any", placeholder: S.scenario[sc].duration_s, value: sim.duration });
+  dur.addEventListener("input", () => { sim.duration = dur.value; changed(); });
+  const seed = el("input", { type: "number", step: 1, placeholder: S.board.seed, value: sim.seed });
+  seed.addEventListener("input", () => { sim.seed = seed.value; changed(); });
+
+  const PROFILE_NAMES = {};
+  aside.append(
+    el("h2", {}, "Hardware"),
+    selectField("Profile", D.profiles.map((p) => [p, PROFILE_NAMES[p] || p]), S.profile,
+      (v) => { S.profile = v; if (sim.es) stopLive(false); renderSettings(); changed(); }),
+    hintEl(pcbOn ? "Pressure in ADC counts through the op-amp front end; data reaches the phone over a simulated Bluetooth link."
+                 : "The breadboard rig: A301 divider into the ESP32 ADC, lines over USB serial."),
+
+    el("h2", {}, "Scenario"),
+    selectField("Scenario", Object.keys(D.scenarios).map((k) => [k, k]), sim.scenario, (v) => { sim.scenario = v; renderSettings(); changed(); }),
+    hintEl(D.scenarios[sim.scenario]),
+    el("div", { class: "field" }, el("label", {}, "Duration (s)"), dur),
+    el("div", { class: "field" }, el("label", {}, "Seed"), seed),
+
+    ...(pcbOn ? pcbSections() : esp32Sections()),
 
     el("h2", {}, "Rider"),
     numberField({ label: "Mass", path: ["rider", "mass_kg"], unit: "kg", min: 30, max: 130, step: 1 }),
@@ -383,8 +518,17 @@ function renderSettings() {
     ...genericFields(["scenario", sc], S.scenario[sc], ["duration_s"]),
 
     el("h2", {}, "Everything else"),
-    ...["sensor", "adc", "imu", "board"].map((sec) =>
-      el("details", {}, el("summary", {}, sec), ...genericFields([sec], S[sec]))),
+    ...(pcbOn ? ["imu", "board"] : ["sensor", "adc", "imu", "board"]).map((sec) =>
+      el("details", {}, el("summary", {}, sec === "imu" && pcbOn ? "imu (noise, shared)" : sec), ...genericFields([sec], S[sec]))),
+    ...(pcbOn ? [
+      nestedDetails(["sensor_models"], S.sensor_models, "sensor models"),
+      el("details", {}, el("summary", {}, "op-amp rails"), ...genericFields(["profile_pcb", "opamp"], S.profile_pcb.opamp)),
+      el("details", {}, el("summary", {}, "adc"), ...genericFields(["profile_pcb", "adc"], S.profile_pcb.adc)),
+      el("details", {}, el("summary", {}, "temperature"), ...genericFields(["profile_pcb", "temperature"], S.profile_pcb.temperature)),
+      el("details", {}, el("summary", {}, "LEDs (PROVISIONAL)"), ...genericFields(["profile_pcb", "leds"], S.profile_pcb.leds)),
+      el("details", {}, el("summary", {}, "boot"), ...genericFields(["profile_pcb"], S.profile_pcb, ["sensor_model"])),
+      nestedDetails(["profile_pcb", "override"], S.profile_pcb.override, "pcb overrides of shared settings"),
+    ] : []),
     el("details", {}, el("summary", {}, "other scenarios"),
       ...Object.keys(S.scenario).filter((k) => k !== sc).map((k) =>
         el("details", { style: "margin-left:10px" }, el("summary", {}, k), ...genericFields(["scenario", k], S.scenario[k])))),
@@ -402,8 +546,38 @@ function setStatus(text, error = false) {
 }
 
 function chartOpts() {
-  return { floor: sim.settings.adc.floor_mv, ceiling: sim.settings.adc.ceiling_mv,
-           names: sim.settings.channel.map((c, i) => c.name || `p${i}`) };
+  const S = sim.settings, pcbOn = S.profile === "pcb";
+  const chans = pcbOn ? S.profile_pcb.channel : S.channel;
+  return { floor: S.adc.floor_mv, ceiling: S.adc.ceiling_mv, pcb: pcbOn ? sim.pcbMeta : null,
+           names: chans.map((c, i) => c.name || `p${i}`), onCursor: showLeds };
+}
+
+function sampleRate() {
+  return sim.settings.profile === "pcb" ? sim.settings.profile_pcb.imu.report_rate_hz : sim.settings.board.rate_hz;
+}
+
+// ---- PCB: LEDs at the cursor (or the latest sample), events list ----
+function showLeds(idx) {
+  const box = $("#pcb-leds"), cd = sim.charts && sim.charts.last;
+  if (!cd || !cd.pcb) { box.hidden = true; return; }
+  box.hidden = false;
+  const i = idx == null || idx < 0 ? cd.x.length - 1 : idx;
+  const at = i >= 0 ? ` at ${cd.x[i].toFixed(2)} s` : "";
+  const set = (id, on) => { const d = $(id); d.classList.toggle("on", !!on); d.nextElementSibling.textContent = on ? "on" : "off"; };
+  set("#led-green", cd.leds[0][i]); set("#led-red", cd.leds[1][i]);
+  $("#led-when").textContent = idx == null || idx < 0 ? (sim.es ? "latest sample" : "last sample") + at : "cursor" + at;
+}
+
+function showEvents(cd) {
+  const list = $("#sim-events"), head = $("#sim-events-head");
+  list.innerHTML = "";
+  const show = cd.pcb;
+  list.hidden = head.hidden = !show;
+  if (!show) return;
+  if (!cd.events.length) { list.append(el("li", {}, "No boots, drops or lost samples in this run.")); return; }
+  for (const [x, text, i] of cd.events.slice(-50)) {
+    list.append(el("li", {}, el("span", { class: "t" }, `${x.toFixed(2)} s`), ` session ${cd.session[i]}, seq ${cd.seq[i]}: ${text}`));
+  }
 }
 
 async function regenerate() {
@@ -414,11 +588,14 @@ async function regenerate() {
     const j = await r.json();
     if (id !== sim.req) return;
     if (!r.ok) return setStatus(j.error, true);
+    sim.pcbMeta = j.pcb || null;
     const cd = chartData(columnsFromLines(j.header, j.lines, j.labels));
     sim.charts.opts = chartOpts();
     sim.charts.set(cd);
     statsTable($("#sim-stats"), cd, chartOpts());
-    setStatus(`${j.lines.length} samples, ${(j.lines.length / j.rate_hz).toFixed(1)} s at ${j.rate_hz} Hz. Drag across a chart to zoom, double-click to zoom out.`);
+    showLeds(null); showEvents(cd);
+    const span = cd.x.length ? cd.x[cd.x.length - 1] - cd.x[0] + 1 / j.rate_hz : 0;
+    setStatus(`${j.lines.length} samples over ${span.toFixed(1)} s at ${j.rate_hz} Hz${cd.pcb ? " (as received by the phone)" : ""}. Drag across a chart to zoom, double-click to zoom out.`);
   } catch (e) {
     if (id === sim.req) setStatus("Can't reach the dashboard server. Is dashboard.py still running?", true);
   }
@@ -431,6 +608,7 @@ function startLive() {
   const es = new EventSource("/api/live?q=" + encodeURIComponent(JSON.stringify(requestBody())));
   sim.es = es;
   let last = 0;
+  es.addEventListener("pcb", (ev) => { sim.pcbMeta = JSON.parse(ev.data); });
   es.addEventListener("header", (ev) => {
     const lines = JSON.parse(ev.data);
     sim.liveHeader = lines[lines.length - 1].split(",");
@@ -439,7 +617,7 @@ function startLive() {
   es.onmessage = (ev) => {
     const batch = JSON.parse(ev.data);
     const now = Date.now() / 1000;
-    const rate = sim.settings.board.rate_hz;
+    const rate = sampleRate();
     for (const [i, line] of batch.entries()) {
       sim.live.push(line); sim.liveLabels.push(sim.label);
       if (sim.recording) sim.recording.rows.push([(now - (batch.length - 1 - i) / rate).toFixed(4), line, sim.label]);
@@ -452,6 +630,7 @@ function startLive() {
     const cd = chartData(columnsFromLines(sim.liveHeader, sim.live, sim.liveLabels), sim.liveT0);
     sim.charts.opts = chartOpts();
     sim.charts.set(cd);
+    showLeds(null); showEvents(cd);
     setStatus(`Live at ${rate} Hz, last ${LIVE_WINDOW_S} s.` + (sim.recording ? ` Recording: ${sim.recording.rows.length} samples.` : "") + " Keys 0–9 set the label, space clears it.");
   };
   es.onerror = () => { if (sim.es === es) setStatus("Live stream stopped: the settings may be invalid, or the server stopped.", true); };
@@ -494,19 +673,30 @@ function tomlValue(v) {
 }
 function tomlDiff(cur, base, full = false) {
   const out = [];
+  const isTable = (v) => v && typeof v === "object" && !Array.isArray(v);
+  const isTableList = (v) => Array.isArray(v) && v.length && v.every(isTable);
+  const same = (a, b) => JSON.stringify(a) === JSON.stringify(b);
   const walk = (c, b, path) => {
-    const scal = Object.entries(c).filter(([k, v]) => typeof v !== "object" || Array.isArray(v))
-      .filter(([k, v]) => full || JSON.stringify(v) !== JSON.stringify(b && b[k]));
+    const scal = Object.entries(c).filter(([k, v]) => !isTable(v) && !isTableList(v))
+      .filter(([k, v]) => full || !same(v, b && b[k]));
     if (scal.length) { out.push(`[${path.join(".")}]`, ...scal.map(([k, v]) => `${k} = ${tomlValue(v)}`), ""); }
-    for (const [k, v] of Object.entries(c)) if (v && typeof v === "object" && !Array.isArray(v)) walk(v, b && b[k], [...path, k]);
-  };
-  for (const [k, v] of Object.entries(cur)) {
-    if (k === "channel") {
-      if (full || JSON.stringify(v) !== JSON.stringify(base.channel)) {
-        if (!full) out.push("# [[channel]] replaces the whole list, so every channel is listed");
-        for (const ch of v) out.push("[[channel]]", ...Object.entries(ch).map(([a, b]) => `${a} = ${tomlValue(b)}`), "");
+    for (const [k, v] of Object.entries(c)) {
+      const name = [...path, k].join(".");
+      if (isTable(v)) walk(v, b && b[k], [...path, k]);
+      else if (isTableList(v) && (full || !same(v, b && b[k]))) {
+        if (!full) out.push(`# [[${name}]] replaces the whole list, so every entry is listed`);
+        for (const ch of v) out.push(`[[${name}]]`, ...Object.entries(ch).map(([a, x]) => `${a} = ${tomlValue(x)}`), "");
       }
-    } else walk(v, base[k], [k]);
+    }
+  };
+  const top = Object.entries(cur).filter(([k, v]) => !isTable(v) && !isTableList(v) && (full || !same(v, base[k])));
+  if (top.length) out.push(...top.map(([k, v]) => `${k} = ${tomlValue(v)}`), "");
+  for (const [k, v] of Object.entries(cur)) {
+    if (isTable(v)) walk(v, base[k], [k]);
+    else if (isTableList(v) && (full || !same(v, base[k]))) {
+      if (!full) out.push(`# [[${k}]] replaces the whole list, so every entry is listed`);
+      for (const ch of v) out.push(`[[${k}]]`, ...Object.entries(ch).map(([a, x]) => `${a} = ${tomlValue(x)}`), "");
+    }
   }
   return out.join("\n") || "# No changes from the starting settings.";
 }
@@ -523,7 +713,7 @@ function parseLog(text) {
     const line = raw.trim();
     if (!line) continue;
     if (line.startsWith("#")) { comments++; continue; }
-    if (line.startsWith("host_time") || line.startsWith("t_ms")) {
+    if (/^(host_time|t_ms|session|rx_s),/.test(line)) {
       header = line.split(",");
       hasHost = header[0] === "host_time";
       hasLabel = header[header.length - 1] === "label";
@@ -548,13 +738,58 @@ function parseLog(text) {
       const h = header[i];
       if (h === "host_time") { host.push(+p[i]); continue; }
       if (h === "label") { labels.push(p[i]); continue; }
-      cols[j++].push(+p[i]);
+      cols[j++].push(h === "event" ? p[i] : +p[i]);
     }
+  }
+  // PCB logs: t_ms restarts at every boot, so chart against receive time (rx_s)
+  if (dataHeader.includes("seq") && !dataHeader.includes("rx_s")) {
+    const t = cols[dataHeader.indexOf("t_ms")];
+    let rx;
+    if (hasHost) rx = host.map((h) => h - host[0]);
+    else {   // raw stream: no receive time; join the sessions end to end
+      let off = 0;
+      rx = t.map((v, i) => { if (i && v < t[i - 1]) off += t[i - 1] - v + 10; return (v + off) / 1000; });
+    }
+    dataHeader.unshift("rx_s"); cols.unshift(rx);
   }
   return { header: dataHeader, cols, labels: hasLabel ? labels : [], host, comments, hasHost };
 }
 
+// PCB logs: VBIAS, top rail, IMU clipping, sequence gaps, module resets
+function checkPcbLog(d, cd) {
+  const flags = [], P = PCB_DEFAULT;
+  const n = cd.x.length;
+  let lost = 0, gaps = 0, sessions = 0, boots = 0;
+  const dts = [];
+  for (let i = 0; i < n; i++) {
+    if (i && cd.session[i] === cd.session[i - 1]) {
+      const step = (cd.seq[i] - cd.seq[i - 1] + 65536) % 65536;
+      if (step > 1) { gaps++; lost += step - 1; } else if (step === 1) dts.push(cd.tms[i] - cd.tms[i - 1]);
+    } else sessions++;
+  }
+  for (const [, text] of cd.events) if (/\bboot\b/.test(text)) boots++;
+  const sorted = [...dts].sort((a, b) => a - b);
+  const median = sorted[Math.floor(sorted.length / 2)] || 0;
+  if (sessions > 1) flags.push(`${sessions - 1} module reset(s): the log has ${sessions} sessions (each restarts seq and t_ms from 0)${boots ? `, ${boots} boot(s) marked` : ""}. Look for brown-outs, the watchdog, or the reset button.`);
+  if (gaps) flags.push(`${gaps} sequence gap(s), ${lost} sample(s) lost in all: Bluetooth packets were lost or the link dropped.`);
+  cd.pressure.forEach((p, i) => {
+    if (!p.length) return;
+    const name = cd.pnames[i];
+    const atBias = p.filter((v) => Math.abs(v - P.vbias_counts) <= VBIAS_BAND).length / p.length;
+    const atTop = p.filter((v) => v >= P.top_counts - 25).length / p.length;
+    if (atBias > 0.95) flags.push(`${name} sits at VBIAS (${P.vbias_counts} ± ${VBIAS_BAND} counts) ${(atBias * 100).toFixed(0)}% of the time: the sensor is unplugged, or was never loaded (an unloaded sensor reads only about 13 counts above VBIAS with Rf = 100 kΩ).`);
+    if (atTop > 0.05) flags.push(`${name} is at the top rail (≥ ${P.top_counts - 25} counts) ${(atTop * 100).toFixed(0)}% of the time: a short across the sensor, or Rf too large for the load.`);
+  });
+  const clipA = P.accel_max - 0.05, clipG = P.gyro_max - 1;
+  const aClip = cd.accel.slice(0, 3).reduce((s, a) => s + a.filter((v) => Math.abs(v) >= clipA).length, 0);
+  const gClip = cd.gyro.reduce((s, a) => s + a.filter((v) => Math.abs(v) >= clipG).length, 0);
+  if (aClip) flags.push(`Accelerometer at its ±8 g limit in ${aClip} reading(s): landings and impacts are cut off there.`);
+  if (gClip) flags.push(`Gyro at its ±2000 °/s limit in ${gClip} reading(s): fast spins are cut off there.`);
+  return { flags, median, resets: Math.max(0, sessions - 1), gaps, lost, sessions };
+}
+
 function checkLog(d, cd) {
+  if (cd.pcb) return checkPcbLog(d, cd);
   const flags = [];
   const t = d.cols[d.header.indexOf("t_ms")];
   const dts = [];
@@ -601,19 +836,20 @@ async function openLog(file) {
   const cd = chartData(d);
   const check = checkLog(d, cd);
   $("#log-info").hidden = false;
-  $("#log-name").textContent = file.name + (/_sim/.test(file.name) ? "  (simulated)" : "");
+  $("#log-name").textContent = file.name + (cd.pcb ? "  (PCB log)" : "") + (/_sim/.test(file.name) ? "  (simulated)" : "");
   const n = d.cols[0].length;
   const dur = cd.x.length ? cd.x[cd.x.length - 1] : 0;
   const labelSet = [...new Set(d.labels.filter(Boolean))].sort();
   const items = [["Samples", n.toLocaleString()], ["Length", `${dur.toFixed(1)} s`],
     ["Rate", check.median ? `${(1000 / check.median).toFixed(1)} Hz` : "–"],
-    ["Pressure channels", String(cd.pressure.length)], ["Labels used", labelSet.length ? labelSet.join(" ") : "none"],
-    ["Gaps / resets", `${check.gaps} / ${check.resets}`]];
+    ["Pressure channels", String(cd.pressure.length) + (cd.pcb ? " (ADC counts)" : "")],
+    ["Labels used", labelSet.length ? labelSet.join(" ") : "none"],
+    cd.pcb ? ["Sessions / lost samples", `${check.sessions} / ${check.lost}`] : ["Gaps / resets", `${check.gaps} / ${check.resets}`]];
   $("#log-summary").innerHTML = "";
   for (const [k, v] of items) $("#log-summary").append(el("div", {}, el("div", { class: "k" }, k), el("div", { class: "v" }, v)));
   $("#log-flags").innerHTML = "";
   if (check.flags.length) for (const f of check.flags) $("#log-flags").append(el("li", {}, f));
-  else $("#log-flags").append(el("li", { class: "ok" }, "No wiring or timing problems spotted."));
+  else $("#log-flags").append(el("li", { class: "ok" }, cd.pcb ? "No stuck channels, clipping, gaps or resets spotted." : "No wiring or timing problems spotted."));
   if (!viewerCharts) viewerCharts = new ChartSet($("#log-charts"), { floor: 142, ceiling: 3155 });
   viewerCharts.dirty = true;
   viewerCharts.set(cd);

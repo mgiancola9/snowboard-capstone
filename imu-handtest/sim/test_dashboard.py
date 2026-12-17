@@ -96,6 +96,71 @@ class Api(unittest.TestCase):
             batch = json.loads(r.readline().decode()[len("data: "):])
             self.assertEqual(len(batch), 10)
 
+    # -- pcb profile --------------------------------------------------------------------
+    def pcb_settings(self):
+        s = fb.load_config()
+        s["profile"] = "pcb"
+        return s
+
+    def test_defaults_list_profiles_and_pcb_faults(self):
+        d = json.loads(self.get("/api/defaults")[1])
+        self.assertEqual(d["profiles"], ["esp32", "pcb"])
+        self.assertNotIn("floating", d["pcb_faults"])
+
+    def test_generate_pcb_matches_cli(self):
+        import io
+        import pcb
+        code, body = self.post("/api/generate", {"scenario": "jump", "duration": 3, "settings": self.pcb_settings()})
+        self.assertEqual(code, 200)
+        d = json.loads(body)
+        self.assertEqual(d["profile"], "pcb")
+        self.assertEqual(d["header"][:3], ["rx_s", "session", "seq"])
+        self.assertIn("p0_counts", d["header"])
+        self.assertEqual(d["pcb"]["vbias_counts"], 620)
+        self.assertAlmostEqual(d["pcb"]["accel_max"], 8 * fb.G)
+        out = io.StringIO()
+        pcb.run_stream(pcb.PcbBoard("jump", fb.load_config(profile="pcb")), 3, out)
+        cli = out.getvalue().splitlines()[3:]
+        self.assertEqual([l.split(",", 1)[1] for l in d["lines"]], cli)
+
+    def test_pcb_faults_and_resets_reach_the_page(self):
+        s = self.pcb_settings()
+        s["profile_pcb"]["channel"][0]["fault"] = "unplugged"
+        s["profile_pcb"]["reset"]["button_presses_at_s"] = [1.0]
+        d = json.loads(self.post("/api/generate", {"scenario": "still", "duration": 4, "settings": s})[1])
+        i = d["header"].index("p0_counts")
+        self.assertTrue(all(abs(int(l.split(",")[i]) - 620) < 8 for l in d["lines"]))
+        self.assertTrue(any("boot (reset button)" in l for l in d["lines"]))
+
+    def test_pcb_rejects_esp32_faults(self):
+        s = self.pcb_settings()
+        s["profile_pcb"]["channel"][0]["fault"] = "floating"
+        code, msg = self.post("/api/generate", {"scenario": "still", "settings": s})
+        self.assertEqual(code, 400)
+        self.assertIn("esp32", json.loads(msg)["error"])
+
+    def test_pcb_csv_is_the_log_layout(self):
+        code, body = self.post("/api/csv", {"scenario": "carve", "duration": 2, "settings": self.pcb_settings()})
+        lines = body.decode().splitlines()
+        self.assertEqual(code, 200)
+        self.assertTrue(lines[0].startswith("host_time,session,seq,t_ms,"))
+        self.assertEqual(len(lines), 201)
+
+    def test_pcb_live_stream(self):
+        q = urllib.request.quote(json.dumps({"scenario": "carve", "settings": self.pcb_settings()}))
+        with urllib.request.urlopen(f"{self.url}/api/live?q={q}", timeout=5) as r:
+            self.assertEqual(r.readline().strip(), b"event: pcb")
+            self.assertIn(b"vbias_counts", r.readline())
+            r.readline()
+            self.assertEqual(r.readline().strip(), b"event: header")
+            self.assertIn(b"rx_s,session,seq", r.readline())
+            r.readline()
+            rows = []
+            while len(rows) < 20:
+                rows += json.loads(r.readline().decode()[len("data: "):])
+                r.readline()
+            self.assertEqual([int(x.split(",")[2]) for x in rows[:20]], list(range(20)))
+
 
 if __name__ == "__main__":
     unittest.main()

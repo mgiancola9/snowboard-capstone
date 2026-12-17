@@ -44,6 +44,12 @@ CHANNEL_KEYS = {"name", "pin", "placement", "load_share", "fault",
                 "pulldown_ohm", "filter_cap_f", "vcc_v"}
 PLACEMENTS = {"front-toe", "front-heel", "rear-toe", "rear-heel", "front", "rear", "none"}
 FAULTS = {"", "floating", "no-3v3"}
+PROFILES = {"esp32", "pcb"}
+PCB_CHANNEL_KEYS = {"name", "pin", "placement", "load_share", "fault", "rf_ohm"}
+PCB_FAULTS = {"", "unplugged", "short"}
+# Lists of tables ([[...]] blocks) and the keys their entries may have
+LIST_KEYS = {"channel": CHANNEL_KEYS, "profile_pcb.channel": PCB_CHANNEL_KEYS}
+OVERRIDE = "profile_pcb.override"
 
 
 # --------------------------------------------------------------------------------------
@@ -70,23 +76,37 @@ def _is_number(v):
     return isinstance(v, (int, float)) and not isinstance(v, bool)
 
 
-def _check_channel(ch, where):
-    for k in ch:
-        if k not in CHANNEL_KEYS:
-            raise ConfigError(f"{where}: unknown channel setting {k!r}. "
-                              f"Allowed: {', '.join(sorted(CHANNEL_KEYS))}")
+def _check_entries(entries, allowed, where):
+    if not isinstance(entries, list) or not all(isinstance(e, dict) for e in entries):
+        raise ConfigError(f"{where}: must be [[...]] blocks")
+    for i, ch in enumerate(entries):
+        for k in ch:
+            if k not in allowed:
+                raise ConfigError(f"{where} {i}: unknown channel setting {k!r}. "
+                                  f"Allowed: {', '.join(sorted(allowed))}")
+
+
+def _deep_update(base, over):
+    for k, v in over.items():
+        if isinstance(v, dict) and isinstance(base.get(k), dict):
+            _deep_update(base[k], v)
+        else:
+            base[k] = copy.deepcopy(v)
+    return base
 
 
 def _merge(base, over, where, path=""):
     for k, v in over.items():
         key = f"{path}{k}"
+        if key == OVERRIDE:  # free-form; checked against the shared settings in _validate
+            if not isinstance(v, dict):
+                raise ConfigError(f"{where}: {key!r} must be a table")
+            _deep_update(base.setdefault(k, {}), v)
+            continue
         if k not in base:
             raise ConfigError(f"{where}: unknown setting {key!r} (check the spelling against rig.toml)")
-        if k == "channel" and not path:
-            if not isinstance(v, list):
-                raise ConfigError(f"{where}: 'channel' must be [[channel]] blocks")
-            for i, ch in enumerate(v):
-                _check_channel(ch, f"{where} channel {i}")
+        if key in LIST_KEYS:
+            _check_entries(v, LIST_KEYS[key], f"{where} {key}")
             base[k] = copy.deepcopy(v)
         elif isinstance(base[k], dict):
             if not isinstance(v, dict):
@@ -110,22 +130,30 @@ def _apply_set(cfg, item):
         raise ConfigError(f"--set {item!r}: use key=value, e.g. pcb.pulldown_ohm=100e3")
     key, text = item.split("=", 1)
     parts = key.strip().split(".")
-    node = cfg
+    value = _parse_value(text.strip())
+    node, named, entry_of = cfg, [], None   # named: the path without list indexes
     for i, p in enumerate(parts[:-1]):
         if isinstance(node, list):
             if not p.isdigit() or int(p) >= len(node):
                 raise ConfigError(f"--set {key}: no channel {p} (there are {len(node)})")
             node = node[int(p)]
-        elif p in node:
+            entry_of = ".".join(named)          # node is an entry of this [[list]]
+            continue
+        entry_of = None
+        named.append(p)
+        if ".".join(named).startswith(OVERRIDE) and len(named) > 2:
+            node = node.setdefault(p, {})
+        elif isinstance(node, dict) and p in node:
             node = node[p]
         else:
             raise ConfigError(f"--set {key}: unknown setting {'.'.join(parts[:i + 1])!r}")
     last = parts[-1]
-    value = _parse_value(text.strip())
-    if isinstance(node, dict) and "placement" in node:  # a channel
-        if last not in CHANNEL_KEYS:
+    if entry_of in LIST_KEYS:
+        if last not in LIST_KEYS[entry_of]:
             raise ConfigError(f"--set {key}: unknown channel setting {last!r}")
         node[last] = value
+    elif isinstance(node, dict) and ".".join(named).startswith(OVERRIDE):
+        node[last] = value           # checked against the shared settings in _validate
     elif isinstance(node, dict):
         if last not in node:
             raise ConfigError(f"--set {key}: unknown setting (check rig.toml)")
@@ -134,6 +162,27 @@ def _apply_set(cfg, item):
         node[last] = value
     else:
         raise ConfigError(f"--set {key}: can't set that")
+
+
+def cfg_get(cfg, dotted):
+    node = cfg
+    for p in dotted.split("."):
+        node = node[p]
+    return node
+
+
+def active_channels(cfg):
+    return cfg["profile_pcb"]["channel"] if cfg.get("profile") == "pcb" else cfg["channel"]
+
+
+def effective_config(cfg):
+    """The settings a board runs with: for the pcb profile, its override laid over the
+    shared sections."""
+    if cfg.get("profile") != "pcb":
+        return cfg
+    eff = copy.deepcopy(cfg)
+    _merge(eff, eff["profile_pcb"].get("override", {}), OVERRIDE)
+    return eff
 
 
 def _validate(cfg):
@@ -154,23 +203,68 @@ def _validate(cfg):
         raise ConfigError("pcb.pulldown_ohm and pcb.vcc_v must be positive")
     if cfg["sensor"]["ref_force_n"] <= 0 or cfg["sensor"]["ref_resistance_ohm"] <= 0:
         raise ConfigError("sensor.ref_force_n and sensor.ref_resistance_ohm must be positive")
-    sw = cfg["scenario"]["scale_sweep"]
+    if cfg.get("profile", "esp32") not in PROFILES:
+        raise ConfigError(f"profile must be one of {', '.join(sorted(PROFILES))}")
+    _validate_pcb(cfg)
+    if cfg.get("profile") == "pcb":
+        chans = cfg["profile_pcb"]["channel"]
+    sw = effective_config(cfg)["scenario"]["scale_sweep"]
     if chans and not 0 <= sw["channel"] < len(chans):
         raise ConfigError(f"scenario.scale_sweep.channel must be 0..{len(chans) - 1}")
 
 
-def load_config(paths=(), sets=(), n_fsr=None):
-    """rig.toml, then each --config file over it, then each --set, then --fsr."""
+def _validate_pcb(cfg):
+    pc = cfg["profile_pcb"]
+    try:
+        effective_config({**cfg, "profile": "pcb"})
+    except SystemExit as e:
+        raise ConfigError(f"{OVERRIDE}: {e}")
+    if pc["sensor_model"] not in cfg["sensor_models"]:
+        raise ConfigError(f"profile_pcb.sensor_model must be one of {', '.join(sorted(cfg['sensor_models']))}")
+    if len(pc["channel"]) > 2:
+        raise ConfigError("profile_pcb has two pressure channels (PA0, PA1); at most 2 [[profile_pcb.channel]]")
+    for i, ch in enumerate(pc["channel"]):
+        if ch.get("placement", "none") not in PLACEMENTS:
+            raise ConfigError(f"profile_pcb channel {i}: placement must be one of {', '.join(sorted(PLACEMENTS))}")
+        if ch.get("fault", "") not in PCB_FAULTS:
+            raise ConfigError(f"profile_pcb channel {i}: fault must be \"\", \"unplugged\" or \"short\" "
+                              "(floating and no-3v3 are esp32 faults)")
+        if not ch.get("rf_ohm", 0) > 0:
+            raise ConfigError(f"profile_pcb channel {i}: rf_ohm must be positive")
+    if not 0 < pc["imu"]["report_rate_hz"] <= 1000:
+        raise ConfigError("profile_pcb.imu.report_rate_hz must be between 0 and 1000")
+    if not 8 <= pc["adc"]["bits"] <= 16:
+        raise ConfigError("profile_pcb.adc.bits must be 8..16")
+    ble = pc["ble"]
+    if not 0 <= ble["loss_rate"] <= 1:
+        raise ConfigError("profile_pcb.ble.loss_rate must be 0..1")
+    if ble["connection_interval_ms"] <= 0 or ble["notifications_per_interval"] < 1:
+        raise ConfigError("profile_pcb.ble: connection_interval_ms and notifications_per_interval must be positive")
+    import ble_packets
+    need = ble_packets.HEADER_SIZE + ble_packets.SAMPLE_SIZE
+    if ble["payload_bytes"] < need:
+        raise ConfigError(f"profile_pcb.ble.payload_bytes {ble['payload_bytes']} can't hold one sample "
+                          f"({need} bytes): the default MTU's 20-byte payload is too small for the "
+                          "provisional packet; the phone must negotiate a larger MTU")
+    for k in ("r_top_ohm", "r_bottom_ohm"):
+        if pc["bias"][k] <= 0:
+            raise ConfigError(f"profile_pcb.bias.{k} must be positive")
+
+
+def load_config(paths=(), sets=(), n_fsr=None, profile=None):
+    """rig.toml, then each --config file over it, then each --set, then --profile, then --fsr."""
     cfg = _read_toml(DEFAULT_CONFIG)
     for p in paths:
         _merge(cfg, _read_toml(p), p)
     for s in sets:
         _apply_set(cfg, s)
+    if profile is not None:
+        cfg["profile"] = profile
     if n_fsr is not None:
-        if not 0 <= n_fsr <= len(cfg["channel"]):
-            raise ConfigError(f"--fsr {n_fsr}: the settings define {len(cfg['channel'])} channel(s); "
-                              "add [[channel]] blocks for more")
-        cfg["channel"] = cfg["channel"][:n_fsr]
+        holder = cfg["profile_pcb"] if cfg.get("profile") == "pcb" else cfg
+        if not 0 <= n_fsr <= len(holder["channel"]):
+            raise ConfigError(f"--fsr {n_fsr}: the settings define {len(holder['channel'])} channel(s)")
+        holder["channel"] = holder["channel"][:n_fsr]
     _validate(cfg)
     return cfg
 
@@ -187,24 +281,38 @@ def dump_config(cfg):
             return "[" + ", ".join(val(x) for x in v) + "]"
         return repr(v)
 
-    out = []
+    def is_tables(v):
+        return isinstance(v, list) and bool(v) and all(isinstance(x, dict) for x in v)
+
+    def plain(d):
+        return {k: v for k, v in d.items() if not isinstance(v, dict) and not is_tables(v)}
+
+    out = [f"{k} = {val(v)}" for k, v in plain(cfg).items()]
+    if out:
+        out.append("")
+
+    def blocks(name, items):
+        for item in items:
+            out.append(f"[[{name}]]")
+            out.extend(f"{ck} = {val(cv)}" for ck, cv in item.items())
+            out.append("")
 
     def table(name, d):
-        scalars = {k: v for k, v in d.items() if not isinstance(v, dict)}
-        if scalars:
+        scalars = plain(d)
+        if scalars or not d:
             out.append(f"[{name}]")
             out.extend(f"{k} = {val(v)}" for k, v in scalars.items())
             out.append("")
+        for k, v in d.items():
+            if is_tables(v):
+                blocks(f"{name}.{k}", v)
         for k, v in d.items():
             if isinstance(v, dict):
                 table(f"{name}.{k}", v)
 
     for k, v in cfg.items():
-        if k == "channel":
-            for ch in v:
-                out.append("[[channel]]")
-                out.extend(f"{ck} = {val(cv)}" for ck, cv in ch.items())
-                out.append("")
+        if is_tables(v):
+            blocks(k, v)
         elif isinstance(v, dict):
             table(k, v)
     return "\n".join(out)
@@ -394,6 +502,9 @@ class Jump(Scenario):
             spike = math.exp(-((x - 0.15) / 0.12) ** 2)
             load = 1 + (p["landing_g"] - 1) * spike
             a_vert = (p["landing_g"] - 1) * G * spike
+            shock_s = p.get("landing_shock_s", 0.0)
+            if p.get("landing_shock_g", 0.0) > 0 and local < t_land + shock_s:
+                a_vert += p["landing_shock_g"] * G * math.sin(math.pi * (local - t_land) / shock_s)
         total = self.weight * load
         if load > 0:
             total *= 1 + 0.03 * self.rng.normal()
@@ -443,8 +554,38 @@ def _mix(s0, s1, w):
     return (*out, loads, s1[6] if w >= 0.5 else s0[6])
 
 
+class HardSnowChatter(Scenario):
+    """Carving on hard, rough snow: high-frequency vibration on the IMU and the sensors."""
+    key = "hard_snow_chatter"
+    N_TONES = 8
+
+    def __init__(self, cfg, n, rng):
+        super().__init__(cfg, n, rng)
+        self.carve = Carve(cfg, n, rng)
+        p = self.p
+        # A fixed set of tones in the vibration band, one set per axis. The signal is a
+        # function of time evaluated at each sample, so tones above half the sample rate
+        # alias into the data, as they would on the board.
+        self.tones = [(rng.uniform(p["band_low_hz"], p["band_high_hz"], self.N_TONES),
+                       rng.uniform(0, 2 * math.pi, self.N_TONES)) for _ in range(7)]
+
+    def _vib(self, axis, t):
+        f, ph = self.tones[axis]
+        return float(np.sum(np.sin(2 * math.pi * f * t + ph))) / math.sqrt(self.N_TONES / 2)
+
+    def state(self, t):
+        roll, pitch, yaw, a_vert, lat, loads, label = self.carve.state(t)
+        p = self.p
+        acc = (0.4 * p["vib_accel_g"] * G * self._vib(0, t), 0.4 * p["vib_accel_g"] * G * self._vib(1, t),
+               p["vib_accel_g"] * G * self._vib(2, t))
+        gyro = tuple(p["vib_gyro_dps"] * self._vib(3 + i, t) for i in range(3))
+        m = 1 + p["vib_load_share"] * self._vib(6, t)
+        loads = {k: (max(0.0, f * m), toe) for k, (f, toe) in loads.items()}
+        return roll, pitch, yaw, a_vert, lat, loads, label, {"acc": acc, "gyro": gyro}
+
+
 SCENARIOS = {"still": Still, "tilt": Tilt, "scale-sweep": ScaleSweep,
-             "carve": Carve, "jump": Jump, "ride": Ride}
+             "carve": Carve, "jump": Jump, "ride": Ride, "hard-snow-chatter": HardSnowChatter}
 
 
 def map_loads(loads, channels):
@@ -508,7 +649,9 @@ class FakeBoard:
     def next_sample(self):
         """Return (line, label) for the next sample."""
         imu, dt = self.imu, self.dt
-        roll, pitch, yaw, a_vert, a_lat, loads, label = self.scn.state(self.t)
+        st = self.scn.state(self.t)
+        roll, pitch, yaw, a_vert, a_lat, loads, label = st[:7]
+        vib = st[7] if len(st) > 7 else None
         yaw += self.yaw_drift_dps * self.t
 
         # Body rates from Euler-angle rates (ZYX), deg/s
@@ -521,6 +664,8 @@ class FakeBoard:
         gyro = np.array([dr - dy * math.sin(th),
                          dp * math.cos(phi) + dy * math.cos(th) * math.sin(phi),
                          -dp * math.sin(phi) + dy * math.cos(th) * math.cos(phi)])
+        if vib:
+            gyro = gyro + np.array(vib["gyro"])
         gx, gy, gz = gyro + self.gyro_bias + self.rng.normal(0, imu["gyro_noise_dps"], 3)
 
         # Specific force in the board frame
@@ -528,6 +673,8 @@ class FakeBoard:
         acc = np.array([-f_up * math.sin(th),
                         f_up * math.sin(phi) * math.cos(th) + a_lat * math.cos(phi),
                         f_up * math.cos(phi) * math.cos(th) - a_lat * math.sin(phi)])
+        if vib:
+            acc = acc + np.array(vib["acc"])
         ax, ay, az = acc + self.rng.normal(0, imu["accel_noise_ms2"], 3)
 
         # Fused orientation (game rotation vector)
@@ -556,6 +703,14 @@ class FakeBoard:
 # --------------------------------------------------------------------------------------
 # Outputs
 # --------------------------------------------------------------------------------------
+
+def make_board(scenario, cfg, seed=None):
+    """The board for the settings' profile: FakeBoard (esp32) or pcb.PcbBoard."""
+    if cfg.get("profile") == "pcb":
+        import pcb
+        return pcb.PcbBoard(scenario, cfg, seed=seed)
+    return FakeBoard(scenario, cfg, seed=seed)
+
 
 def n_samples(board, duration):
     return int(round(duration / board.dt))
@@ -665,6 +820,8 @@ def main(argv=None):
                     help="settings file laid over rig.toml (repeatable, last wins)")
     ap.add_argument("--set", action="append", default=[], metavar="KEY=VALUE",
                     help="change one setting, e.g. pcb.filter_cap_f=47e-9 or channel.1.fault=floating")
+    ap.add_argument("--profile", choices=sorted(PROFILES),
+                    help="hardware: esp32 (bench rig, default from rig.toml) or pcb (the PCB, Bluetooth)")
     ap.add_argument("--fsr", type=int, help="keep only the first N channels")
     ap.add_argument("--seed", type=int, help="random seed (default: board.seed)")
     ap.add_argument("--print-config", action="store_true", help="print the settings in effect and exit")
@@ -673,18 +830,56 @@ def main(argv=None):
                      help="live: virtual serial port + the real plotter (Linux, macOS, WSL)")
     out.add_argument("--serial", action="store_true", help="live: virtual serial port only")
     out.add_argument("--out", metavar="FILE", help="write the raw stream to a file")
-    out.add_argument("--log", metavar="FILE", help="write a live_imu.py-style log (host_time ... label)")
+    out.add_argument("--log", metavar="FILE", help="write a log file (host_time ... label)")
+    out.add_argument("--ble", action="store_true",
+                     help="pcb profile: serve the Bluetooth stand-in on a local TCP port (ble_link.py connects)")
+    out.add_argument("--fit-sensor", metavar="CSV",
+                     help="fit 1/R = k x F to measured points (load_n or load_kg, resistance_ohm) and exit")
     ap.add_argument("--plot-log", metavar="FILE", help="with --plot, have the plotter log to this file")
     ap.add_argument("--link", metavar="PATH", help="with --serial, also make this symlink to the port")
     ap.add_argument("--fast", action="store_true", help="live modes: don't pace to real time")
     args = ap.parse_args(argv)
 
-    cfg = load_config(args.config, args.set, args.fsr)
+    if args.fit_sensor:
+        import pcb
+        try:
+            r = pcb.fit_sensor(args.fit_sensor)
+        except (OSError, ValueError) as e:
+            raise SystemExit(str(e))
+        print(f"Fit of 1/R = k x F to {r['points']} points: k = {r['k_siemens_per_n']:.4g} S/N, "
+              f"R² = {r['r2']:.4f}, worst resistance error {r['worst_resistance_error'] * 100:.1f}%")
+        print("In rig.toml, under the sensor model ([sensor_models.a201]):")
+        print(f"k_siemens_per_n = {r['k_siemens_per_n']:.4g}   # fitted from {args.fit_sensor}")
+        print(f'# or keep the file in use: points_csv = "{args.fit_sensor}"')
+        return
+    cfg = load_config(args.config, args.set, args.fsr, args.profile)
     if args.print_config:
         print(dump_config(cfg))
         return
-    board = FakeBoard(args.scenario, cfg, seed=args.seed)
+    board = make_board(args.scenario, cfg, seed=args.seed)
     duration = args.duration if args.duration is not None else board.duration
+
+    if cfg["profile"] == "pcb":
+        import ble_link
+        import pcb
+        if args.plot or args.serial:
+            raise SystemExit("The PCB has no USB serial link, so --plot and --serial are esp32 only. "
+                             "Use --ble (Bluetooth stand-in), --log, --out or the dashboard.")
+        if args.ble:
+            stats = ble_link.serve(board, args.duration, realtime=not args.fast)
+            print(f"Link: {dict(stats)}", file=sys.stderr)
+        elif args.log:
+            n = pcb.run_log(board, duration, args.log)
+            print(f"Wrote {n} samples to {args.log}", file=sys.stderr)
+        elif args.out:
+            with open(args.out, "w") as f:
+                pcb.run_stream(board, duration, f)
+            print(f"Wrote {args.out}", file=sys.stderr)
+        else:
+            pcb.run_stream(board, duration, sys.stdout)
+        return
+    if args.ble:
+        raise SystemExit("--ble is for the pcb profile (the bench rig talks USB serial): add --profile pcb")
 
     if args.plot or args.serial:
         if os.name == "nt":
@@ -706,4 +901,7 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
-    main()
+    try:
+        main()
+    except BrokenPipeError:      # e.g. piped into head
+        sys.stderr.close()

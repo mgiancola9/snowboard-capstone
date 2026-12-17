@@ -32,7 +32,14 @@
         <button class="btn" id="btn-toml">Settings as TOML</button>
         <button class="btn" id="btn-reset">Reset to rig.toml</button>
       </div>
+      <div class="leds" id="pcb-leds" hidden>
+        <span><span class="led green" id="led-green"></span>Status LED (green, PB5): <b>off</b></span>
+        <span><span class="led red" id="led-red"></span>Error LED (red, PB7): <b>off</b></span>
+        <span class="status" id="led-when"></span>
+      </div>
       <div id="sim-charts"></div>
+      <h4 id="sim-events-head" hidden>Events (boots, reset button, link drops, lost samples)</h4>
+      <ul class="events" id="sim-events" hidden></ul>
       <h4>Summary</h4>
       <table class="stats" id="sim-stats"></table>
     </div>
@@ -43,7 +50,7 @@
     <div class="viewer">
       <div class="drop" id="drop">
         Drop a CSV here, or <button class="link" id="pick">choose a file</button>.
-        Logs from <code>live_imu.py --log</code>, the fake board's <code>--log</code> or <code>--out</code>, or this page's downloads.
+        Logs from <code>live_imu.py --log</code>, the fake board's <code>--log</code> or <code>--out</code> (either profile), or this page's downloads.
         <input type="file" id="file" accept=".csv,.txt,text/csv,text/plain" hidden>
       </div>
       <div id="log-info" hidden>

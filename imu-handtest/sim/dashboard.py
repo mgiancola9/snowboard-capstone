@@ -3,6 +3,7 @@ download CSVs, and open real or simulated logs.
 
     python imu-handtest/sim/dashboard.py                 # opens http://127.0.0.1:8050
     python imu-handtest/sim/dashboard.py --config my_rig.toml --port 8060 --no-browser
+    python imu-handtest/sim/dashboard.py --profile pcb   # start on the PCB (switchable in the page)
 
 Runs on Mac, Windows and Linux (no virtual serial port). Python standard library only,
 plus numpy for the simulator. The page works offline; the chart library is in
@@ -14,6 +15,7 @@ import copy
 import json
 import os
 import sys
+import tempfile
 import threading
 import time
 import webbrowser
@@ -22,6 +24,7 @@ from urllib.parse import parse_qs, urlparse
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 import fake_board as fb  # noqa: E402
+import pcb  # noqa: E402
 
 HERE = os.path.dirname(os.path.abspath(__file__))
 WEB = os.path.join(HERE, "dashboard")
@@ -49,14 +52,40 @@ def build(base_cfg, body):
     except SystemExit as e:  # ConfigError
         raise BadRequest(str(e))
     seed = body.get("seed")
-    board = fb.FakeBoard(scenario, cfg, seed=None if seed in (None, "") else int(seed))
+    board = fb.make_board(scenario, cfg, seed=None if seed in (None, "") else int(seed))
     duration = float(body.get("duration") or board.duration)
     if not 0 < duration <= MAX_SECONDS:
         raise BadRequest(f"duration must be between 0 and {MAX_SECONDS} s")
     return board, duration
 
 
+def is_pcb(board):
+    return isinstance(board, pcb.PcbBoard)
+
+
+def pcb_meta(board):
+    """What the page needs to draw the PCB's charts: ADC scale, VBIAS, rails, IMU ranges."""
+    fe = board.fe[0] if board.fe else None
+    return {"full_counts": fe.full if fe else 4095, "vref_v": fe.vref if fe else 3.3,
+            "vbias_v": board.vbias, "vbias_counts": fe.to_counts(board.vbias) if fe else 620,
+            "top_counts": board.top_counts[0] if fe else 4095,
+            "accel_max": board.acc_max, "gyro_max": board.gyro_max}
+
+
+def pcb_line(arrival, row, board):
+    """A receiver row with its arrival time first (rx_s): t_ms restarts at every boot, so
+    the charts use the time the phone received the sample."""
+    return f"{arrival:.4f}," + pcb.format_row(row, board.n_fsr, board.pimu["output_quaternion"])
+
+
+def pcb_header(board):
+    return ["rx_s"] + board.columns()
+
+
 def generate(board, duration):
+    if is_pcb(board):
+        rows, _ = pcb.run_offline(board, duration)
+        return [pcb_line(a, r, board) for a, r, _ in rows], [lab for _, _, lab in rows]
     lines, labels = [], []
     for _ in range(fb.n_samples(board, duration)):
         line, label = board.next_sample()
@@ -106,6 +135,8 @@ class Handler(BaseHTTPRequestHandler):
                 "columns": fb.COLUMNS,
                 "placements": sorted(fb.PLACEMENTS),
                 "faults": sorted(fb.FAULTS),
+                "pcb_faults": sorted(fb.PCB_FAULTS),
+                "profiles": sorted(fb.PROFILES),
                 "max_seconds": MAX_SECONDS,
             }))
         if url.path == "/api/live":
@@ -119,18 +150,30 @@ class Handler(BaseHTTPRequestHandler):
             board, duration = build(self.base_cfg, body)
             if url.path == "/api/generate":
                 lines, labels = generate(board, duration)
-                header = board.startup_lines()[-1].split(",")
-                return self.send(200, json.dumps({"header": header, "lines": lines,
-                                                  "labels": labels, "rate_hz": 1 / board.dt}))
+                out = {"lines": lines, "labels": labels, "rate_hz": 1 / board.dt}
+                if is_pcb(board):
+                    out.update(profile="pcb", header=pcb_header(board), pcb=pcb_meta(board))
+                else:
+                    out.update(profile="esp32", header=board.startup_lines()[-1].split(","))
+                return self.send(200, json.dumps(out))
             if url.path == "/api/csv":
+                name = f"{body.get('scenario', 'run')}_sim.csv"
+                disp = {"Content-Disposition": f'attachment; filename="{name}"'}
+                if is_pcb(board):   # the same file as fake_board.py --profile pcb --log
+                    fd, path = tempfile.mkstemp(suffix=".csv")
+                    os.close(fd)
+                    try:
+                        pcb.run_log(board, duration, path)
+                        with open(path, "rb") as f:
+                            return self.send(200, f.read(), "text/csv; charset=utf-8", disp)
+                    finally:
+                        os.remove(path)
                 lines, labels = generate(board, duration)
                 t0 = time.time()
                 head = ["host_time"] + board.startup_lines()[-1].split(",") + ["label"]
                 rows = [",".join(head)] + [f"{t0 + i * board.dt:.4f},{l},{lab}"
                                            for i, (l, lab) in enumerate(zip(lines, labels))]
-                name = f"{body.get('scenario', 'run')}_sim.csv"
-                return self.send(200, "\r\n".join(rows) + "\r\n", "text/csv; charset=utf-8",
-                                 {"Content-Disposition": f'attachment; filename="{name}"'})
+                return self.send(200, "\r\n".join(rows) + "\r\n", "text/csv; charset=utf-8", disp)
             if url.path == "/api/toml":
                 return self.send(200, fb.dump_config(board.cfg), "text/plain; charset=utf-8")
             self.send(404, json.dumps({"error": "not found"}))
@@ -157,10 +200,22 @@ class Handler(BaseHTTPRequestHandler):
         self.end_headers()
         per_batch = max(1, int(round(LIVE_BATCH_S / board.dt)))
         t_next = time.monotonic()
+        if is_pcb(board):
+            pipe = pcb.Pipeline(board)
+            head = pcb.header_lines(board)[:-1] + [",".join(pcb_header(board))]
+            meta = f"event: pcb\ndata: {json.dumps(pcb_meta(board))}\n\n"
+
+            def next_batch():
+                return [pcb_line(a, r, board) for _ in range(per_batch) for a, r, _ in pipe.step()]
+        else:
+            head, meta = board.startup_lines(), ""
+
+            def next_batch():
+                return [board.next_sample()[0] for _ in range(per_batch)]
         try:
-            self.wfile.write(f"event: header\ndata: {json.dumps(board.startup_lines())}\n\n".encode())
+            self.wfile.write(f"{meta}event: header\ndata: {json.dumps(head)}\n\n".encode())
             while True:
-                batch = [board.next_sample()[0] for _ in range(per_batch)]
+                batch = next_batch()
                 self.wfile.write(f"data: {json.dumps(batch)}\n\n".encode())
                 self.wfile.flush()
                 t_next += per_batch * board.dt
@@ -173,13 +228,14 @@ def main(argv=None):
     ap = argparse.ArgumentParser(description="Browser dashboard for the fake board.")
     ap.add_argument("--config", action="append", default=[], metavar="FILE",
                     help="settings file laid over rig.toml, as the page's starting point")
+    ap.add_argument("--profile", choices=sorted(fb.PROFILES), help="start on this hardware profile")
     ap.add_argument("--port", type=int, default=8050)
     ap.add_argument("--host", default="127.0.0.1",
                     help="127.0.0.1 keeps it on this computer (default); 0.0.0.0 shares it on your network")
     ap.add_argument("--no-browser", action="store_true", help="don't open a browser tab")
     args = ap.parse_args(argv)
 
-    Handler.base_cfg = fb.load_config(args.config)
+    Handler.base_cfg = fb.load_config(args.config, profile=args.profile)
     try:
         server = ThreadingHTTPServer((args.host, args.port), Handler)
     except OSError as e:
