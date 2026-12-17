@@ -42,11 +42,12 @@ def front_end(*sets, ch=0):
 
 
 class Esp32Unchanged(unittest.TestCase):
-    """Output of the esp32 profile before the pcb profile was added (commit 0d6a26a)."""
+    """Pins the esp32 output. Changed on purpose once: IMU noise, steps and timing fitted to
+    bench logs t1/t2. If this fails, the bench-rig data changed: update only on purpose."""
     EXPECTED = {
-        "still": "e1a96b05febb60f1242d49be8ca992810a420c0218820aa4515607e72398d815",
-        "jump": "48f885d27900badbf59340f3ff1e46126c19a060c391ce2058fac83cdcd280b7",
-        "ride": "8718885fb94dc369332617f0f9ef3b67398b7601a731e7d856585d8a7a1d6120",
+        "still": "dfb980f0af6cb3b8ea3a7a5488e5a80e7364f1824c78e552e89cf364bed8a19a",
+        "jump": "8efd6db93784f032422a49c748b42590c6a1b162bbba918d38124b48094fdef3",
+        "ride": "836e91f5e47525da9a7fcfe56fe76125665eccfd8fd94064469d5ebe610d7bbf",
     }
 
     def test_esp32_output_is_byte_identical(self):

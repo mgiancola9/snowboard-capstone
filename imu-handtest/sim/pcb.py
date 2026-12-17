@@ -256,7 +256,7 @@ class PcbBoard:
             gyro = gyro + np.array(vib["gyro"])
             acc = acc + np.array(vib["acc"])
         gyro = gyro + self.gyro_bias + self.rng.normal(0, self.imu["gyro_noise_dps"], 3)
-        acc = acc + self.rng.normal(0, self.imu["accel_noise_ms2"], 3)
+        acc = acc * self.imu["accel_scale"] + self.rng.normal(0, self.imu["accel_noise_ms2"], 3)
         n = self.imu["orientation_noise_deg"]
         r_n, p_n, y_n = roll + self.rng.normal(0, n), pitch + self.rng.normal(0, n), yaw + self.rng.normal(0, n)
 

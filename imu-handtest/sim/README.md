@@ -200,11 +200,17 @@ mounting is fixed.
 - The gyro reads body rates from the angle rates, plus a fixed bias and noise.
 - `roll_acc` / `pitch_acc` are computed as the firmware does, so they disagree with `roll` /
   `pitch` while the board accelerates (turns, landings), as on the real board.
+- Noise, output steps and timing are fitted to the first bench logs
+  (`data/bench/t1_*.csv`, `t2_*.csv`): gyro and accelerometer readings come in the BNO085's
+  own steps (0.112 °/s, 0.0039 m/s²), gravity reads 9.61 m/s² (`accel_scale` 0.98, measured
+  on one unit), and each `t_ms` is off its 10 ms slot by about 1 ms, so gaps run 5–16 ms as
+  on the rig. **Use `t_ms` for time; don't assume 10 ms per sample.**
 - Axis directions follow the firmware's maths. Check them against the real board's mounting
   before relying on signs.
 
 **Not modelled (esp32):** any part beyond supply, pull-down and filter capacitor; the board
-resetting and resending its startup lines when the port opens; USB timing jitter. (The pcb
+resetting and resending its startup lines when the port opens; host-side USB delays
+(`host_time` is evenly spaced). (The pcb
 profile adds the op-amp stage, vibration and temperature drift.)
 
 ## The PCB profile

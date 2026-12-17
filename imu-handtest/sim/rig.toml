@@ -22,6 +22,9 @@ profile = "esp32"      # "esp32" or "pcb"; or run with --profile pcb
 rate_hz = 100          # output rate; the firmware's REPORT_INTERVAL_US = 10000
 boot_ms = 1530         # millis() at the first sample after reset
 seed = 0               # random seed; same seed + same settings = same data
+timestamp_jitter_ms = 0.95     # esp32: t_ms of each sample is off its 10 ms slot by this much (sd).
+                               # Bench logs t1/t2: spacing 5-21 ms, mostly 9-12, sd 1.33 ms,
+                               # next-gap correlation -0.4 (so jitter, not drift). Mean 10.02 ms.
 
 [adc]                  # esp32 profile only. ESP32 ADC1 at 11 dB attenuation, read with analogReadMilliVolts
 floor_mv = 142         # lowest reading the ESP32 reports (not 0 V)
@@ -70,9 +73,13 @@ creep_per_decade = 0.0         # resistance drift under a steady load, share per
                                # (A301 datasheet: under 5%/log time, i.e. up to 0.05)
 
 [imu]                  # BNO085: game rotation vector + accelerometer + calibrated gyro
-orientation_noise_deg = 0.05
-accel_noise_ms2 = 0.04
-gyro_noise_dps = 0.12
+orientation_noise_deg = 0.015 # bench log t1 at rest: roll sd 0.014, pitch sd 0.017
+accel_noise_ms2 = 0.04         # t1 at rest: sd 0.02 (x) to 0.05 (y)
+gyro_noise_dps = 0.075         # t1 at rest: sd 0.07-0.09 after the steps below
+accel_scale = 0.98             # t1 and t2 at rest read |a| = 9.61 m/s², 2% under g. Measured on one
+                               # BNO085; may be that unit's calibration. 1.0 = ideal
+accel_resolution_ms2 = 0.00390625  # BNO085 Q8 m/s² (1/256): the steps seen in t1/t2
+gyro_resolution_dps = 0.1119   # BNO085 Q9 rad/s (1/512 rad/s): the 0.11 °/s steps seen in t1/t2
 gyro_bias_sd_dps = 0.05        # fixed bias per run, drawn with this spread
 yaw_drift_sd_dps = 0.008       # slow yaw wander (no magnetometer in the game rotation vector)
 

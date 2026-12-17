@@ -609,6 +609,11 @@ def map_loads(loads, channels):
 # The board
 # --------------------------------------------------------------------------------------
 
+def quantize(v, step):
+    """Round to the sensor's output resolution (0 = off)."""
+    return np.round(np.asarray(v) / step) * step if step else np.asarray(v)
+
+
 class FakeBoard:
     """Turns a scenario into firmware-identical output lines."""
 
@@ -624,6 +629,7 @@ class FakeBoard:
         self.imu = imu
         self.t = 0.0
         self.t_ms0 = b["boot_ms"]
+        self.last_t_ms = -1
         self.yaw_offset = 0.0
         self.last_yaw = 0.0
         self.prev = None
@@ -666,7 +672,8 @@ class FakeBoard:
                          -dp * math.sin(phi) + dy * math.cos(th) * math.cos(phi)])
         if vib:
             gyro = gyro + np.array(vib["gyro"])
-        gx, gy, gz = gyro + self.gyro_bias + self.rng.normal(0, imu["gyro_noise_dps"], 3)
+        gx, gy, gz = quantize(gyro + self.gyro_bias + self.rng.normal(0, imu["gyro_noise_dps"], 3),
+                              imu["gyro_resolution_dps"])
 
         # Specific force in the board frame
         f_up = G + a_vert
@@ -675,7 +682,8 @@ class FakeBoard:
                         f_up * math.cos(phi) * math.cos(th) - a_lat * math.sin(phi)])
         if vib:
             acc = acc + np.array(vib["acc"])
-        ax, ay, az = acc + self.rng.normal(0, imu["accel_noise_ms2"], 3)
+        ax, ay, az = quantize(acc * imu["accel_scale"] + self.rng.normal(0, imu["accel_noise_ms2"], 3),
+                              imu["accel_resolution_ms2"])
 
         # Fused orientation (game rotation vector)
         n = imu["orientation_noise_deg"]
@@ -690,7 +698,10 @@ class FakeBoard:
 
         forces = map_loads(loads, self.channels)
         mv = [ch.step(f) for ch, f in zip(self.fsr, forces)]
-        t_ms = self.t_ms0 + int(round(self.t * 1000))
+        jit = self.cfg["board"]["timestamp_jitter_ms"]
+        t_ms = self.t_ms0 + int(round(self.t * 1000 + (self.rng.normal(0, jit) if jit else 0)))
+        t_ms = max(t_ms, self.last_t_ms + 1)
+        self.last_t_ms = t_ms
         self.t += dt
 
         line = (f"{t_ms},{r_out:.2f},{p_out:.2f},{y_out:.2f},{roll_acc:.2f},{pitch_acc:.2f},"

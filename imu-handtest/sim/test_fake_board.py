@@ -46,7 +46,7 @@ class Format(unittest.TestCase):
         self.assertTrue(r[12].isdigit())                         # %d mV
 
     def test_rate_follows_setting(self):
-        t = [int(r[0]) for r in stream("still", 2)[2]]
+        t = [int(r[0]) for r in stream("still", 2, "board.timestamp_jitter_ms=0")[2]]
         self.assertTrue(all(b - a == 10 for a, b in zip(t, t[1:])))
         rows = stream("still", 1, "board.rate_hz=50")[2]
         self.assertEqual(len(rows), 50)
@@ -172,7 +172,21 @@ class Physics(unittest.TestCase):
     def test_gravity_magnitude_at_rest(self):
         for r in stream("still", 2)[2]:
             ax, ay, az = map(float, r[6:9])
-            self.assertAlmostEqual(math.sqrt(ax * ax + ay * ay + az * az), 9.81, delta=0.25)
+            self.assertAlmostEqual(math.sqrt(ax * ax + ay * ay + az * az), 9.61, delta=0.25)   # accel_scale 0.98
+
+    def test_timestamps_jitter_like_the_bench_logs(self):
+        t = [int(r[0]) for r in stream("still", 60)[2]]
+        d = [b - a for a, b in zip(t, t[1:])]
+        mean = sum(d) / len(d)
+        sd = math.sqrt(sum((x - mean) ** 2 for x in d) / len(d))
+        self.assertAlmostEqual(mean, 10.0, delta=0.05)
+        self.assertAlmostEqual(sd, 1.33, delta=0.25)           # t1/t2: 1.33 ms
+        self.assertTrue(all(x > 0 for x in d))
+
+    def test_imu_steps_are_the_bno085_resolution(self):
+        for r in stream("still", 2)[2]:
+            for v in r[9:12]:
+                self.assertAlmostEqual(float(v) / 0.1119, round(float(v) / 0.1119), delta=0.06)
 
     def test_airborne_is_near_free_fall(self):
         rows = stream("jump", 8)[2]
