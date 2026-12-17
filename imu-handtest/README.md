@@ -98,3 +98,28 @@ Close the Arduino Serial Monitor first, since only one program can hold the port
 
 Keys in the plot window: `0`-`9` tag samples in the CSV `label` column, space clears the tag,
 `z` recalibrates (GY-521, hold it still) or zeroes yaw (BNO085).
+
+## Bluetooth (BNO085 sketch)
+
+The BNO085 sketch also sends its output over Bluetooth Low Energy, so the board can run from a
+power bank with no cable. USB keeps working at the same time.
+
+1. Flash with `READABLE = false` and `PRINT_EVERY = 1`, as for the live plot. `USE_BLE = true`
+   is the default. The board advertises as `SnowboardIMU` (`BLE_NAME`).
+2. Unplug USB and power the board from the power bank.
+3. On the laptop:
+   ```
+   .venv/bin/python imu-handtest/tools/live_imu.py --ble --log data/<test-name>.csv
+   ```
+   The first time, macOS asks to let the terminal use Bluetooth: allow it (System Settings →
+   Privacy & Security → Bluetooth). Don't pair the board in System Settings; the script
+   connects by itself. `--ble OtherName` connects to a board with a different `BLE_NAME`.
+
+The plot, labels and `z` work as over USB. If the link drops, the script reconnects on its
+own; samples sent while it was down are lost, which shows as a jump in `t_ms`.
+
+- **Check the rate.** The plot's readout shows the rate received. If it stays well under
+  100 Hz, set `BLE_EVERY = 2` (50 Hz over Bluetooth; USB still gets every sample).
+- **Range.** Expect roughly 10–30 m, less with a body between the board and the laptop.
+- **Power bank.** Some banks switch off when the current draw is small (the ESP32 draws about
+  100 mA). Leave it running a few minutes before relying on it.

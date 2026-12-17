@@ -13,10 +13,18 @@
 //   gx, gy, gz             angular rate in deg/s
 //   p0_mv, p1_mv, ...      FSR divider voltage in mV, one column per entry in FSR_PINS
 //
-// Send 'z' over serial to zero yaw at the current heading.
+// Send 'z' over serial or BLE to zero yaw at the current heading.
 // Library: "Adafruit BNO08x" (Arduino Library Manager; install its dependencies when prompted).
+//
+// BLE: the same lines also go out over Bluetooth Low Energy, so the board can run from a power
+// bank. It advertises as BLE_NAME with the Nordic UART Service layout: notifications on TX carry
+// the text stream, writes to RX take commands ('z'). The header is resent each time a client
+// subscribes. Connect with: tools/live_imu.py --ble
 
 #include <Adafruit_BNO08x.h>
+#include <BLE2902.h>
+#include <BLEDevice.h>
+#include <BLEServer.h>
 #include <SPI.h>
 #include <math.h>
 
@@ -40,6 +48,24 @@ const int FSR_PINS[] = {34};          // one sensor; use {34, 35} for two
 const int NUM_FSR = sizeof(FSR_PINS) / sizeof(FSR_PINS[0]);
 const int FSR_OVERSAMPLE = 8;         // average several readings to cut ADC noise
 
+// BLE output. BLE_EVERY = 2 sends every other sample (50 Hz) if the link drops lines;
+// USB serial always gets every sample.
+const bool USE_BLE = true;
+const char *BLE_NAME = "SnowboardIMU";
+const int BLE_EVERY = 1;
+#define NUS_SERVICE "6e400001-b5a3-f393-e0a9-e50e24dcca9e"
+#define NUS_RX      "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  // laptop -> board
+#define NUS_TX      "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  // board -> laptop
+
+BLEServer *bleServer = nullptr;
+BLECharacteristic *bleTx = nullptr;
+BLE2902 *bleTxCccd = nullptr;
+volatile bool bleConnected = false, bleRestartAdv = false, zeroRequested = false;
+bool bleSubscribed = false;
+char bleBuf[4096];                    // lines waiting to be sent; whole lines are dropped if full
+size_t bleLen = 0;
+uint32_t bleLastSend = 0, bleDropped = 0;
+
 Adafruit_BNO08x bno08x(BNO085_RESET);
 sh2_SensorValue_t sensorValue;
 
@@ -47,11 +73,97 @@ float ax = 0, ay = 0, az = 0;
 float gx = 0, gy = 0, gz = 0;
 float yawOffset = 0, lastYaw = 0;
 
+class ServerCallbacks : public BLEServerCallbacks {
+  void onConnect(BLEServer *) override { bleConnected = true; }
+  void onDisconnect(BLEServer *) override { bleConnected = false; bleRestartAdv = true; }
+};
+
+class RxCallbacks : public BLECharacteristicCallbacks {
+  void onWrite(BLECharacteristic *c) override {
+    if (c->getValue().indexOf('z') >= 0) zeroRequested = true;
+  }
+};
+
+void bleQueue(const char *line) {
+  if (!bleSubscribed) return;
+  size_t n = strlen(line);
+  if (bleLen + n + 1 > sizeof(bleBuf)) { bleDropped++; return; }
+  memcpy(bleBuf + bleLen, line, n);
+  bleLen += n;
+  bleBuf[bleLen++] = '\n';
+}
+
+// Send one line to USB serial and, when a client is subscribed, to BLE.
+void emit(const char *line) {
+  Serial.println(line);
+  if (USE_BLE) bleQueue(line);
+}
+
+void headerLine(char *out, size_t size) {
+  int n = snprintf(out, size, "t_ms,roll,pitch,yaw,roll_acc,pitch_acc,ax,ay,az,gx,gy,gz");
+  for (int i = 0; i < NUM_FSR; i++) n += snprintf(out + n, size - n, ",p%d_mv", i);
+}
+
+void bleSetup() {
+  BLEDevice::init(BLE_NAME);
+  BLEDevice::setMTU(247);
+  bleServer = BLEDevice::createServer();
+  bleServer->setCallbacks(new ServerCallbacks());
+  BLEService *svc = bleServer->createService(NUS_SERVICE);
+  bleTx = svc->createCharacteristic(NUS_TX, BLECharacteristic::PROPERTY_NOTIFY);
+  bleTxCccd = new BLE2902();
+  bleTx->addDescriptor(bleTxCccd);
+  BLECharacteristic *rx = svc->createCharacteristic(
+      NUS_RX, BLECharacteristic::PROPERTY_WRITE | BLECharacteristic::PROPERTY_WRITE_NR);
+  rx->setCallbacks(new RxCallbacks());
+  svc->start();
+  BLEAdvertising *adv = BLEDevice::getAdvertising();
+  adv->addServiceUUID(NUS_SERVICE);
+  adv->setScanResponse(true);
+  BLEDevice::startAdvertising();
+  Serial.printf("# BLE advertising as %s\n", BLE_NAME);
+}
+
+// Called every loop: tracks the subscription and sends queued text in MTU-sized chunks,
+// at most one notification every 7 ms so the BLE stack's queue doesn't overflow.
+void bleService() {
+  if (bleRestartAdv) {
+    bleRestartAdv = false;
+    delay(100);
+    bleServer->startAdvertising();
+    Serial.println("# BLE client disconnected, advertising again");
+  }
+  bool sub = bleConnected && bleTxCccd->getNotifications();
+  if (sub != bleSubscribed) {
+    bleSubscribed = sub;
+    bleLen = 0;
+    if (sub) {
+      char line[160];
+      snprintf(line, sizeof(line), "# BLE client subscribed, MTU %u",
+               bleServer->getPeerMTU(bleServer->getConnId()));
+      emit(line);
+      headerLine(line, sizeof(line));
+      emit(line);
+    }
+  }
+  if (!bleSubscribed || bleLen == 0) return;
+  uint32_t now = millis();
+  size_t chunk = bleServer->getPeerMTU(bleServer->getConnId()) - 3;
+  if (now - bleLastSend < 7) return;
+  if (bleLen < chunk && now - bleLastSend < 30) return;  // wait to fill a packet
+  size_t n = bleLen < chunk ? bleLen : chunk;
+  bleTx->setValue((uint8_t *)bleBuf, n);
+  bleTx->notify();
+  memmove(bleBuf, bleBuf + n, bleLen - n);
+  bleLen -= n;
+  bleLastSend = now;
+}
+
 void enableReports() {
   bool ok = bno08x.enableReport(SH2_GAME_ROTATION_VECTOR, REPORT_INTERVAL_US) &&
             bno08x.enableReport(SH2_ACCELEROMETER, REPORT_INTERVAL_US) &&
             bno08x.enableReport(SH2_GYROSCOPE_CALIBRATED, REPORT_INTERVAL_US);
-  Serial.println(ok ? "# reports enabled" : "# ERROR: could not enable reports");
+  emit(ok ? "# reports enabled" : "# ERROR: could not enable reports");
 }
 
 int readFsrMv(int pin) {
@@ -63,17 +175,22 @@ int readFsrMv(int pin) {
 void printSample(float roll, float pitch, float yaw, float rollAcc, float pitchAcc,
                  float ax, float ay, float az, float gx, float gy, float gz) {
   if (++sampleCount % PRINT_EVERY != 0) return;
+  char line[200];
+  int n;
   if (READABLE) {
-    Serial.printf("roll:%.1f,pitch:%.1f,yaw:%.1f,ax:%.2f,ay:%.2f,az:%.2f,gx:%.1f,gy:%.1f,gz:%.1f",
-                  roll, pitch, yaw, ax, ay, az, gx, gy, gz);
-    for (int i = 0; i < NUM_FSR; i++) Serial.printf(",p%d:%d", i, readFsrMv(FSR_PINS[i]));
+    n = snprintf(line, sizeof(line),
+                 "roll:%.1f,pitch:%.1f,yaw:%.1f,ax:%.2f,ay:%.2f,az:%.2f,gx:%.1f,gy:%.1f,gz:%.1f",
+                 roll, pitch, yaw, ax, ay, az, gx, gy, gz);
+    for (int i = 0; i < NUM_FSR; i++)
+      n += snprintf(line + n, sizeof(line) - n, ",p%d:%d", i, readFsrMv(FSR_PINS[i]));
   } else {
-    Serial.printf("%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f",
-                  millis(), roll, pitch, yaw, rollAcc, pitchAcc,
-                  ax, ay, az, gx, gy, gz);
-    for (int i = 0; i < NUM_FSR; i++) Serial.printf(",%d", readFsrMv(FSR_PINS[i]));
+    n = snprintf(line, sizeof(line), "%lu,%.2f,%.2f,%.2f,%.2f,%.2f,%.3f,%.3f,%.3f,%.2f,%.2f,%.2f",
+                 millis(), roll, pitch, yaw, rollAcc, pitchAcc, ax, ay, az, gx, gy, gz);
+    for (int i = 0; i < NUM_FSR; i++)
+      n += snprintf(line + n, sizeof(line) - n, ",%d", readFsrMv(FSR_PINS[i]));
   }
-  Serial.println();
+  Serial.println(line);
+  if (USE_BLE && sampleCount % BLE_EVERY == 0) bleQueue(line);
 }
 
 void setup() {
@@ -93,20 +210,24 @@ void setup() {
   Serial.println("# BNO085 found over SPI");
   enableReports();
   if (!READABLE) {
-    Serial.print("t_ms,roll,pitch,yaw,roll_acc,pitch_acc,ax,ay,az,gx,gy,gz");
-    for (int i = 0; i < NUM_FSR; i++) Serial.printf(",p%d_mv", i);
-    Serial.println();
+    char header[160];
+    headerLine(header, sizeof(header));
+    Serial.println(header);
   }
+  if (USE_BLE) bleSetup();
 }
 
 void loop() {
-  if (Serial.available() && Serial.read() == 'z') {
+  if (USE_BLE) bleService();
+
+  if ((Serial.available() && Serial.read() == 'z') || zeroRequested) {
+    zeroRequested = false;
     yawOffset += lastYaw;
-    Serial.println("# yaw zeroed");
+    emit("# yaw zeroed");
   }
 
   if (bno08x.wasReset()) {
-    Serial.println("# sensor reset, re-enabling reports");
+    emit("# sensor reset, re-enabling reports");
     enableReports();
   }
 

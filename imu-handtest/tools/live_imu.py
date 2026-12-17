@@ -5,6 +5,7 @@ treated as pressure channels (p0_mv, p1_mv, ...), so the FSR count is picked up 
 
     python imu-handtest/tools/live_imu.py                 # auto-detect the ESP32 port
     python imu-handtest/tools/live_imu.py --port /dev/cu.usbmodem101 --log run1.csv
+    python imu-handtest/tools/live_imu.py --ble --log run1.csv   # over Bluetooth (BNO085 sketch)
 
 Keys in the plot window: 0-9 writes that digit into the CSV's `label` column
 (for example, the reference angle you're holding), space clears it, and z
@@ -13,6 +14,7 @@ yaw on the BNO085.
 """
 
 import argparse
+import asyncio
 import collections
 import csv
 import threading
@@ -30,6 +32,10 @@ MAX_FSR = 4
 WINDOW_S = 10
 MAX_POINTS = WINDOW_S * 100 * 2  # headroom above 100 Hz
 
+# Nordic UART Service, as set up in imu_handtest_bno085.ino
+NUS_RX = "6e400002-b5a3-f393-e0a9-e50e24dcca9e"  # laptop -> board
+NUS_TX = "6e400003-b5a3-f393-e0a9-e50e24dcca9e"  # board -> laptop
+
 
 def find_port():
     ports = list(list_ports.comports())
@@ -42,11 +48,11 @@ def find_port():
 
 
 class Reader(threading.Thread):
-    """Reads serial on a background thread so the plot never falls behind the stream."""
+    """Reads lines on a background thread so the plot never falls behind the stream.
+    Subclasses supply the lines (run) and the command channel (send)."""
 
-    def __init__(self, port, baud, log_path):
+    def __init__(self, log_path):
         super().__init__(daemon=True)
-        self.ser = serial.Serial(port, baud, timeout=1)
         self.buf = collections.deque(maxlen=MAX_POINTS)
         self.lock = threading.Lock()
         self.label = ""
@@ -55,22 +61,20 @@ class Reader(threading.Thread):
         self.writer = csv.writer(self.log_file) if self.log_file else None
         self.n_fsr = None  # set from the first data line
 
-    def run(self):
-        while True:
-            line = self.ser.readline().decode(errors="ignore").strip()
-            if not line:
-                continue
+    def handle_line(self, line):
+        line = line.strip()
+        if line:
             if line.startswith("#") or line.startswith("t_ms"):
                 print(line)
-                continue
+                return
             parts = line.split(",")
             n_fsr = len(parts) - len(COLUMNS)
             if not 0 <= n_fsr <= MAX_FSR or (self.n_fsr is not None and n_fsr != self.n_fsr):
-                continue
+                return
             try:
                 row = [float(v) for v in parts]
             except ValueError:
-                continue
+                return
             if self.n_fsr is None:
                 self.n_fsr = n_fsr
                 print(f"# {n_fsr} pressure channel(s) detected")
@@ -88,16 +92,84 @@ class Reader(threading.Thread):
             return np.array(self.buf) if self.buf else None
 
 
+class SerialReader(Reader):
+    def __init__(self, port, baud, log_path):
+        super().__init__(log_path)
+        self.ser = serial.Serial(port, baud, timeout=1)
+
+    def run(self):
+        while True:
+            self.handle_line(self.ser.readline().decode(errors="ignore"))
+
+    def send(self, data):
+        self.ser.write(data)
+
+
+class BleReader(Reader):
+    """Finds the board by name, subscribes to its text stream and reconnects if the link drops.
+    Notifications carry pieces of the stream, so they're joined and split on newlines."""
+
+    def __init__(self, name, log_path):
+        super().__init__(log_path)
+        self.name = name
+        self.loop = None
+        self.client = None
+        self.pending = ""
+
+    def on_data(self, _char, data):
+        self.pending += data.decode(errors="ignore")
+        *lines, self.pending = self.pending.split("\n")
+        for line in lines:
+            self.handle_line(line)
+
+    async def session(self):
+        from bleak import BleakClient, BleakScanner
+        while True:
+            print(f"# scanning for {self.name}...")
+            dev = await BleakScanner.find_device_by_name(self.name, timeout=10)
+            if dev is None:
+                print(f"# {self.name} not found; is it powered and not connected elsewhere?")
+                continue
+            lost = asyncio.Event()
+            try:
+                async with BleakClient(dev, disconnected_callback=lambda _c: lost.set()) as client:
+                    self.client = client
+                    self.pending = ""
+                    print(f"# connected to {self.name}")
+                    await client.start_notify(NUS_TX, self.on_data)
+                    await lost.wait()
+            except Exception as e:  # bleak raises several types for a failed connect
+                print(f"# BLE error: {e}")
+            self.client = None
+            print("# BLE link lost, reconnecting")
+            await asyncio.sleep(1)
+
+    def run(self):
+        self.loop = asyncio.new_event_loop()
+        self.loop.run_until_complete(self.session())
+
+    def send(self, data):
+        if self.client and self.loop:
+            asyncio.run_coroutine_threadsafe(
+                self.client.write_gatt_char(NUS_RX, data, response=False), self.loop)
+
+
 def main():
     ap = argparse.ArgumentParser()
     ap.add_argument("--port")
     ap.add_argument("--baud", type=int, default=115200)
     ap.add_argument("--log", help="CSV file to save every sample to")
+    ap.add_argument("--ble", nargs="?", const="SnowboardIMU", metavar="NAME",
+                    help="connect over Bluetooth LE instead of USB (default name SnowboardIMU)")
     args = ap.parse_args()
 
-    port = args.port or find_port()
-    print(f"Opening {port}")
-    reader = Reader(port, args.baud, args.log)
+    if args.ble:
+        port = f"BLE {args.ble}"
+        reader = BleReader(args.ble, args.log)
+    else:
+        port = args.port or find_port()
+        print(f"Opening {port}")
+        reader = SerialReader(port, args.baud, args.log)
     reader.start()
 
     fig, (ax_ang, ax_p, ax_gyro, ax_acc) = plt.subplots(4, 1, figsize=(11, 10), sharex=True)
@@ -142,7 +214,7 @@ def main():
         elif event.key == " ":
             reader.label = ""
         elif event.key == "z":
-            reader.ser.write(b"z")
+            reader.send(b"z")
             return
         print(f"label = {reader.label!r}")
 
