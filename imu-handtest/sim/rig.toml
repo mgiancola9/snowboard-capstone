@@ -1,0 +1,110 @@
+# Fake board settings: every number the simulator uses is in this file.
+#
+# Edit this file directly, or keep it as the reference and put only your changes in your
+# own file, then run with --config my_rig.toml (several --config files stack, last wins).
+# One-off changes from the command line: --set pcb.pulldown_ohm=100e3
+# See the settings in effect: --print-config
+#
+# Units are in the names: _ohm, _f (farads), _v, _mv, _n (newtons), _kg, _deg, _s,
+# _dps (deg/s), _ms2 (m/s²), _g. Numbers like 200e3 and 0.1e-6 are fine.
+
+[board]
+rate_hz = 100          # output rate; the firmware's REPORT_INTERVAL_US = 10000
+boot_ms = 1530         # millis() at the first sample after reset
+seed = 0               # random seed; same seed + same settings = same data
+
+[adc]                  # ESP32 ADC1 at 11 dB attenuation, read with analogReadMilliVolts
+floor_mv = 142         # lowest reading the ESP32 reports (not 0 V)
+ceiling_mv = 3155      # highest reading
+noise_mv = 0.7         # noise after the firmware's 8-sample average (README: ±1 mV at rest)
+
+[pcb]                  # pressure front end, the default for every channel below
+vcc_v = 3.3            # supply across sensor + pull-down
+pulldown_ohm = 200e3   # pull-down resistor (README: 200 kΩ; the old FSR402 rig used 10e3)
+filter_cap_f = 0.1e-6  # pin-to-GND filter capacitor (README: 47e-9 for riding tests; 0 = none)
+
+# One [[channel]] per pressure sensor, in column order: the first is p0_mv, the next p1_mv.
+# Add or remove blocks to change the sensor count (0 to 4), or use --fsr N to keep the first N.
+#
+#   placement   where the sensor sits, for the riding scenarios:
+#               front-toe, front-heel, rear-toe, rear-heel, front, rear, or none
+#   load_share  share of that spot's load the sensor itself carries (a 9.5 mm sensor under
+#               a binding takes only part of it; 1.0 puts it at the ceiling all run)
+#   fault       "" (none), "floating" (GND rail missing: full-scale ~40 Hz noise) or
+#               "no-3v3" (no supply: stuck at the floor)
+#   Any [pcb] value can be overridden per channel: pulldown_ohm, filter_cap_f, vcc_v.
+
+[[channel]]
+name = "p0"
+pin = 34               # for your notes only; the simulator doesn't use it
+placement = "front-toe"
+load_share = 0.1
+fault = ""
+# pulldown_ohm = 200e3
+# filter_cap_f = 0.1e-6
+
+[[channel]]
+name = "p1"
+pin = 35
+placement = "front-heel"
+load_share = 0.1
+fault = ""
+
+[sensor]               # Tekscan FlexiForce A301-100: conductance close to linear in force
+ref_force_n = 20.0             # at this force ...
+ref_resistance_ohm = 130e3     # ... the sensor measures this (fits README: firm press ≈ 2000 mV)
+open_resistance_ohm = 5e6      # unloaded
+max_force_n = 445.0            # rated range; above it the reading stops rising
+creep_per_decade = 0.0         # resistance drift under a steady load, share per decade of time
+                               # (A301 datasheet: under 5%/log time, i.e. up to 0.05)
+
+[imu]                  # BNO085: game rotation vector + accelerometer + calibrated gyro
+orientation_noise_deg = 0.05
+accel_noise_ms2 = 0.04
+gyro_noise_dps = 0.12
+gyro_bias_sd_dps = 0.05        # fixed bias per run, drawn with this spread
+yaw_drift_sd_dps = 0.008       # slow yaw wander (no magnetometer in the game rotation vector)
+
+[rider]
+mass_kg = 75.0
+front_foot_share = 0.5         # share of body weight on the front foot
+
+# ---- Scenarios ------------------------------------------------------------------------
+
+[scenario.still]
+duration_s = 30.0
+
+[scenario.tilt]                # hand test
+duration_s = 40.0
+roll_deg = 35.0
+pitch_deg = 25.0
+yaw_deg = 60.0
+press_n = 20.0                 # finger press on each sensor in turn
+
+[scenario.scale_sweep]         # README bench test
+duration_s = 44.0
+channel = 0                    # which sensor sits on the scale
+loads_kg = [2, 5, 10, 15]      # label 1, 2, 3, 4
+hold_s = 6.0
+gap_s = 4.0
+
+[scenario.carve]
+duration_s = 60.0
+turn_s = 3.0                   # one turn (heelside or toeside)
+edge_deg = 30.0                # roll at the peak of a turn
+speed_ms = 10.0
+slope_deg = 8.0                # board pitch running downhill
+turn_load_gain = 0.35          # extra load at full edge, share of body weight
+toe_heel_shift = 0.45          # weight shift toward the edge at full edge (0 to 0.5)
+chatter = 0.04                 # random load variation, share
+
+[scenario.jump]
+duration_s = 32.0
+period_s = 8.0                 # one ollie every period
+pop_s = 0.4
+air_s = 0.6
+landing_g = 4.0                # peak load at landing, in body weights
+landing_s = 0.25
+
+[scenario.ride]                # still, carve, jump, carve, still
+duration_s = 70.0

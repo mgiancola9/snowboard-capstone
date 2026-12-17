@@ -23,6 +23,9 @@ mkdir -p data
 With no load, the pressure trace sits at about 142 mV and rises when a sensor is pressed. If
 it doesn't, work through the steps below in order.
 
+**No board?** `sim/fake_board.py` produces the same stream on a virtual serial port or as log
+files, so software and data processing can go ahead without hardware. See `sim/README.md`.
+
 ---
 
 ## 1. Parts

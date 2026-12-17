@@ -1,0 +1,38 @@
+# Example: your own changes, laid over rig.toml. List only what differs.
+#   python imu-handtest/sim/fake_board.py --config imu-handtest/sim/examples/riding_rig.toml --scenario ride --plot
+
+[pcb]
+filter_cap_f = 47e-9          # README: swap to 47 nF before riding tests
+
+[rider]
+mass_kg = 68.0
+
+# Four sensors: toe and heel under each binding. Listing [[channel]] replaces the whole list.
+[[channel]]
+name = "front_toe"
+pin = 34
+placement = "front-toe"
+load_share = 0.1
+fault = ""
+
+[[channel]]
+name = "front_heel"
+pin = 35
+placement = "front-heel"
+load_share = 0.1
+fault = ""
+
+[[channel]]
+name = "rear_toe"
+pin = 32
+placement = "rear-toe"
+load_share = 0.1
+fault = ""
+
+[[channel]]
+name = "rear_heel"
+pin = 33
+placement = "rear-heel"
+load_share = 0.1
+fault = ""
+pulldown_ohm = 100e3          # a part can differ on one channel
