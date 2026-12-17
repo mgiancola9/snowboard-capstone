@@ -78,15 +78,17 @@ received the ESP32's requests. Check DI first, then SCL, SDA and CS, and P0/P1 =
 
 At the top of each sketch:
 
-- `READABLE = true`, `PRINT_EVERY = 50` (default): 2 lines/s of `roll:..,pitch:..,ax:..` for eyeballing in
+- `READABLE = true`, `PRINT_EVERY = 50` (GY-521 default): 2 lines/s of `roll:..,pitch:..,ax:..` for eyeballing in
   Serial Monitor at 115200, or as live graphs in Tools > Serial Plotter.
-- `READABLE = false`, `PRINT_EVERY = 1`: full 100 Hz CSV for `tools/live_imu.py`.
+- `READABLE = false`, `PRINT_EVERY = 1` (BNO085 default, with two sensors on GPIO34/35): full
+  100 Hz CSV for `tools/live_imu.py`, over USB or Bluetooth.
 
 The filter always runs at 100 Hz; `PRINT_EVERY` only thins what gets printed.
 
 ## Live plot
 
-Flash with `READABLE = false` and `PRINT_EVERY = 1` first.
+The BNO085 sketch is already set for this. For the GY-521, flash with `READABLE = false` and
+`PRINT_EVERY = 1` first.
 
 ```
 python3 -m venv .venv
