@@ -219,6 +219,8 @@ def _validate_pcb(cfg):
         effective_config({**cfg, "profile": "pcb"})
     except SystemExit as e:
         raise ConfigError(f"{OVERRIDE}: {e}")
+    if pc["unit_id"] not in (0, 1):
+        raise ConfigError("profile_pcb.unit_id must be 0 (front binding) or 1 (rear)")
     if pc["sensor_model"] not in cfg["sensor_models"]:
         raise ConfigError(f"profile_pcb.sensor_model must be one of {', '.join(sorted(cfg['sensor_models']))}")
     if len(pc["channel"]) > 2:

@@ -45,6 +45,24 @@ class Format(unittest.TestCase):
             self.assertEqual(len(v.split(".")[1]), 3)            # %.3f
         self.assertTrue(r[12].isdigit())                         # %d mV
 
+    def test_example_configs_load_and_run(self):
+        here = os.path.join(os.path.dirname(os.path.abspath(__file__)), "examples")
+        for name in sorted(os.listdir(here)):
+            c = fb.load_config([os.path.join(here, name)])
+            b = fb.make_board("carve", c)
+            for _ in range(10):
+                b.next_sample()
+
+    def test_longboard_example_matches_t5_peaks(self):
+        c = fb.load_config([os.path.join(os.path.dirname(os.path.abspath(__file__)), "examples", "longboard_boot.toml")])
+        b = fb.FakeBoard("carve", c)
+        peaks = [0, 0]
+        for _ in range(6000):
+            parts = b.next_sample()[0].split(",")
+            peaks = [max(peaks[0], int(parts[12])), max(peaks[1], int(parts[13]))]
+        self.assertAlmostEqual(peaks[0], 1026, delta=200)   # t5: front 1026 mV, back 499 mV
+        self.assertAlmostEqual(peaks[1], 499, delta=150)
+
     def test_rate_follows_setting(self):
         t = [int(r[0]) for r in stream("still", 2, "board.timestamp_jitter_ms=0")[2]]
         self.assertTrue(all(b - a == 10 for a, b in zip(t, t[1:])))

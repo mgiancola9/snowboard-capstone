@@ -114,7 +114,7 @@ class Api(unittest.TestCase):
         self.assertEqual(code, 200)
         d = json.loads(body)
         self.assertEqual(d["profile"], "pcb")
-        self.assertEqual(d["header"][:3], ["rx_s", "session", "seq"])
+        self.assertEqual(d["header"][:4], ["rx_s", "unit", "session", "seq"])
         self.assertIn("p0_counts", d["header"])
         self.assertEqual(d["pcb"]["vbias_counts"], 620)
         self.assertAlmostEqual(d["pcb"]["accel_max"], 8 * fb.G)
@@ -143,7 +143,7 @@ class Api(unittest.TestCase):
         code, body = self.post("/api/csv", {"scenario": "carve", "duration": 2, "settings": self.pcb_settings()})
         lines = body.decode().splitlines()
         self.assertEqual(code, 200)
-        self.assertTrue(lines[0].startswith("host_time,session,seq,t_ms,"))
+        self.assertTrue(lines[0].startswith("host_time,unit,session,seq,t_ms,"))
         self.assertEqual(len(lines), 201)
 
     def test_pcb_live_stream(self):
@@ -153,13 +153,13 @@ class Api(unittest.TestCase):
             self.assertIn(b"vbias_counts", r.readline())
             r.readline()
             self.assertEqual(r.readline().strip(), b"event: header")
-            self.assertIn(b"rx_s,session,seq", r.readline())
+            self.assertIn(b"rx_s,unit,session,seq", r.readline())
             r.readline()
             rows = []
             while len(rows) < 20:
                 rows += json.loads(r.readline().decode()[len("data: "):])
                 r.readline()
-            self.assertEqual([int(x.split(",")[2]) for x in rows[:20]], list(range(20)))
+            self.assertEqual([int(x.split(",")[3]) for x in rows[:20]], list(range(20)))
 
 
 if __name__ == "__main__":

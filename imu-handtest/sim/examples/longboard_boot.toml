@@ -1,0 +1,30 @@
+# Example: the 2026-12-17 longboard rides (data/bench/t3-t6), on the esp32 profile.
+# Sensors inside the boot under the insole (no puck), breadboard on the deck, slow turns
+# down a hallway.
+#   python imu-handtest/sim/fake_board.py --config imu-handtest/sim/examples/longboard_boot.toml --scenario carve --log data/longboard_sim.csv
+# Compare with: data/bench/t4_ble_powerbank.csv (200k on both) or t5/t6 (this file's resistors).
+
+[scenario.carve]
+turn_s = 2.0                   # t4: an edge change every ~2.4 s, t6: ~1.6 s
+edge_deg = 8.0                 # t4: board tilt about ±6°, t6 up to ~20°
+slope_deg = 0.0                # flat hallway
+speed_ms = 3.0                 # slow
+
+# p0 front of the foot (toe), p1 back (heel), as in t5/t6. load_share 0.008: about 1% of the
+# foot's load reaches the 9.5 mm pad in the boot (fitted so peaks are 2-5 N, as in t3-t6).
+# Listing [[channel]] replaces the whole list.
+[[channel]]
+name = "front"
+pin = 34
+placement = "front-toe"
+load_share = 0.008
+fault = ""
+pulldown_ohm = 300e3
+
+[[channel]]
+name = "back"
+pin = 35
+placement = "front-heel"
+load_share = 0.008
+fault = ""
+pulldown_ohm = 100e3

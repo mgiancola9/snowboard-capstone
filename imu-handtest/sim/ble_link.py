@@ -112,7 +112,7 @@ class LinkModel:
                 batch = []
                 while self.queue and len(batch) < self.per_notif and self.queue[0][0] == session:
                     batch.append(self.queue.popleft()[1])
-                payload = bp.pack_notification(session, batch)
+                payload = bp.pack_notification(session, batch, batch[0].get("unit", 0))
                 if self.loss and self.rng.random() < self.loss:
                     self.stats["lost_notifications"] += 1
                     self.stats["lost_samples"] += len(batch)
@@ -137,7 +137,7 @@ class Receiver:
     roll/pitch/yaw from the quaternion, and an event note for boots, gaps and reconnects."""
 
     def __init__(self):
-        self.last = None   # (session, seq)
+        self.last = {}     # unit -> (session, seq): front and rear are tracked separately
         self.notes = []
 
     def note(self, text):
@@ -152,14 +152,15 @@ class Receiver:
             booted = s["flags"] & bp.FLAG_BOOT
             if booted:
                 ev.append("boot (reset button)" if s["flags"] & bp.FLAG_BUTTON_BOOT else "boot")
-            if self.last is not None:
-                if self.last[0] == session:
-                    expected = (self.last[1] + 1) & 0xFFFF
+            last = self.last.get(s["unit"])
+            if last is not None:
+                if last[0] == session:
+                    expected = (last[1] + 1) & 0xFFFF
                     if s["seq"] != expected:
                         ev.append(f"{(s['seq'] - expected) & 0xFFFF} samples lost")
                 elif not booted:
                     ev.append(f"new session {session} (boot sample lost)")
-            self.last = (session, s["seq"])
+            self.last[s["unit"]] = (session, s["seq"])
             roll, pitch, yaw = euler_from_quat((s["qw"], s["qx"], s["qy"], s["qz"]))
             rows.append({**s, "session": session, "roll": roll, "pitch": pitch, "yaw": yaw,
                          "event": "; ".join(ev), "arrival": arrival})

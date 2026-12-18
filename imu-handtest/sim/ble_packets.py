@@ -8,9 +8,12 @@ A notification (one BLE GATT notification payload):
 
     offset  size  field
     0       1     version      FORMAT_VERSION
-    1       1     session      increments (wrapping) at every module boot
-    2       1     count        samples in this notification
-    3       31*n  samples
+    1       1     unit         which binding unit sent it: 0 front, 1 rear (two units per rider)
+    2       1     session      increments (wrapping) at every module boot
+    3       1     count        samples in this notification
+    4       31*n  samples
+
+Version 2 added the unit byte, so the phone can tell the front and rear units apart.
 
 A sample (SAMPLE_SIZE = 31 bytes):
 
@@ -29,10 +32,10 @@ A sample (SAMPLE_SIZE = 31 bytes):
 import math
 import struct
 
-FORMAT_VERSION = 1
-HEADER = struct.Struct("<BBB")
+FORMAT_VERSION = 2
+HEADER = struct.Struct("<BBBB")
 SAMPLE = struct.Struct("<HIHH4h3h3hB")
-HEADER_SIZE = HEADER.size          # 3
+HEADER_SIZE = HEADER.size          # 4
 SAMPLE_SIZE = SAMPLE.size          # 31
 
 Q_QUAT = 1 << 14
@@ -81,19 +84,22 @@ def unpack_sample(b):
             "flags": v[14]}
 
 
-def pack_notification(session, samples):
-    return HEADER.pack(FORMAT_VERSION, session & 0xFF, len(samples)) + \
+def pack_notification(session, samples, unit=0):
+    return HEADER.pack(FORMAT_VERSION, unit & 0xFF, session & 0xFF, len(samples)) + \
         b"".join(pack_sample(s) for s in samples)
 
 
 def unpack_notification(payload):
-    """-> (session, [sample dicts]). Raises ValueError on a malformed payload."""
+    """-> (session, [sample dicts, each with "unit"]). Raises ValueError on a malformed payload."""
     if len(payload) < HEADER_SIZE:
         raise ValueError("notification shorter than its header")
-    version, session, count = HEADER.unpack_from(payload)
+    version, unit, session, count = HEADER.unpack_from(payload)
     if version != FORMAT_VERSION:
         raise ValueError(f"packet format version {version}, expected {FORMAT_VERSION}")
     if len(payload) != HEADER_SIZE + count * SAMPLE_SIZE:
         raise ValueError(f"notification length {len(payload)} doesn't match count {count}")
-    return session, [unpack_sample(payload[HEADER_SIZE + i * SAMPLE_SIZE:HEADER_SIZE + (i + 1) * SAMPLE_SIZE])
-                     for i in range(count)]
+    samples = [unpack_sample(payload[HEADER_SIZE + i * SAMPLE_SIZE:HEADER_SIZE + (i + 1) * SAMPLE_SIZE])
+               for i in range(count)]
+    for s in samples:
+        s["unit"] = unit
+    return session, samples

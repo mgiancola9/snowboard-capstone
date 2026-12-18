@@ -173,6 +173,10 @@ The plotter's keys work in the live modes: digits set the label, and `z` zeroes 
 board answers `# yaw zeroed`). Name simulated logs with `_sim` so they're never mistaken for
 bench data.
 
+`examples/longboard_boot.toml` reproduces the 2026-12-17 longboard rides (t3–t6): slow
+2-second turns, small edge angles, sensors in the boot carrying about 1% of the foot's load,
+300 kΩ front and 100 kΩ back. Its peaks match t5 (about 1030 / 500 mV).
+
 ## Model and assumptions
 
 **Pressure.** Each channel is the README's divider: supply → A301 → pin, pin → pull-down →
@@ -187,10 +191,11 @@ about 2000 mV. It gives 2 / 5 / 10 / 15 kg ≈ 1990 / 2610 / 2910 / 3030 mV. **T
 model's guess, not a prediction.** When the real scale sweep is done, fit `ref_force_n` and
 `ref_resistance_ohm` to it.
 
-**Where the sensors sit** isn't decided yet. The default puts p0 at the toe edge and p1 at the
-heel edge under the front binding, each carrying 10% of that spot's load. At 100% a 9.5 mm
-sensor would sit at the ceiling the whole run. Change `placement` and `load_share` when the
-mounting is fixed.
+**Where the sensors sit.** p0 sits at the toe and p1 at the heel under the front binding. The
+esp32 default has each carrying 10% of that spot's load (a bench-rig guess). The longboard
+rides t3–t6, with the sensors inside the boot under the insole and no puck, measured about
+1% (`load_share` 0.008; peaks 2–5 N). That is the planned mounting, so the pcb profile uses
+0.008, and `examples/longboard_boot.toml` does the same on the esp32 profile.
 
 **IMU.**
 - Orientation is the scenario's truth plus noise, with a slow yaw drift (the game rotation
@@ -289,11 +294,12 @@ with the firmware's formulas, and yaw starts at 0 at each boot.
 ### Bluetooth: PROVISIONAL packet format
 
 The real firmware format isn't written. **The format the simulator uses is provisional** and
-defined in one place, [`ble_packets.py`](ble_packets.py) (version 1). When the firmware fixes
+defined in one place, [`ble_packets.py`](ble_packets.py) (version 2). When the firmware fixes
 the real one, change that file and bump the version.
 
-A notification payload is a 3-byte header (version, session, sample count) then 31-byte
-samples, little-endian:
+A notification payload is a 4-byte header (version, unit, session, sample count) then 31-byte
+samples, little-endian. `unit` is 0 for the front binding unit and 1 for the rear
+(`profile_pcb.unit_id`), so the phone can tell the two apart; version 2 added it.
 
 | Bytes | Field | Scaling |
 |---|---|---|
@@ -307,7 +313,7 @@ samples, little-endian:
 
 At the 244-byte payload (MTU 247), 7 samples fit per notification. **The default BLE MTU
 (23, a 20-byte payload) can't carry even one sample**, so the firmware must negotiate a
-larger MTU; the simulator refuses a `payload_bytes` under 34.
+larger MTU; the simulator refuses a `payload_bytes` under 35.
 
 **The link model** (`[profile_pcb.ble]`): samples queue in the firmware's send buffer
 (`tx_buffer_samples`, oldest dropped when full). Every `connection_interval_ms` up to
@@ -332,7 +338,7 @@ reconnects; `ble_link.py` is a reference receiver that reconnects on its own. Us
 `ble_link.connect()` and `ble_packets.unpack_notification()`, as the starting point for the
 phone app's decoder. Port: `port` (8765).
 
-**Output columns (pcb):** `session, seq, t_ms, roll, pitch, yaw, [qw, qx, qy, qz,] ax, ay,
+**Output columns (pcb):** `unit, session, seq, t_ms, roll, pitch, yaw, [qw, qx, qy, qz,] ax, ay,
 az, gx, gy, gz, p0_counts, p1_counts, led_green, led_red, event`. `--log` adds `host_time`
 first (receive time) and `label` last.
 
@@ -350,7 +356,6 @@ and in the `led_green` / `led_red` columns.
 | `sensor_models.a201.k_siemens_per_n` | 9e-8 S/N (≈ 25 kΩ at 445 N) | a fit to bench points (`--fit-sensor`) |
 | `sensor_models.a201.creep_per_decade` | 0.03 | the A201 datasheet or a hold test |
 | `profile_pcb.boot_ms` | 0 | the firmware's tick at the first sample |
-| `profile_pcb.channel.*.load_share` | 0.1 | the mounting, once decided |
 | `profile_pcb.opamp.headroom_low_v`, `headroom_high_v` | 0.02 V | the TLV9004 datasheet's output swing at the load |
 | `profile_pcb.adc.noise_counts` | 1.5 counts rms | a measurement on the board |
 | `profile_pcb.imu.binding_angle_deg` | 15° | the rider's binding angle |
@@ -368,6 +373,15 @@ and in the `led_green` / `led_red` columns.
 
 These follow from the schematic values and the placeholder k; check them once k is
 measured.
+
+- **Rf: 470 kΩ recommended for R3/R4 (schematic: 100 kΩ).** From the longboard rides t3–t6
+  (sensor in the boot, no puck, the planned mounting): a loaded sensor measured about 0.4 µS
+  typical and 1.78 µS (≈ 560 kΩ) at the peak. At 470 kΩ that peak reads about 1140 counts
+  (rest ≈ 680, VBIAS 620), leaving 6.6× headroom to the top rail for harder riding on snow;
+  at 100 kΩ the same peak is only about 100 counts above rest. The profile keeps 100 kΩ until
+  the schematic changes; try `--set profile_pcb.channel.0.rf_ohm=470e3` (and `.1.`). If the
+  A201 reads clearly lower than the A301 in the boot, 680 kΩ; if a harder session peaks above
+  about 5× t3–t6, 330 kΩ.
 
 - **Unplugged and unloaded look almost the same.** With Rf = 100 kΩ an unloaded A201 (5 MΩ)
   reads about 633 counts and an unplugged one 620 (VBIAS): about 13 counts apart, a few

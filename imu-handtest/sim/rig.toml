@@ -164,17 +164,19 @@ points_csv = ""
 [profile_pcb]
 sensor_model = "a201"          # a key of [sensor_models]
 boot_ms = 0                    # HAL tick at the first sample after reset, PLACEHOLDER (firmware not written)
+unit_id = 0                    # which binding unit this is, sent in every packet: 0 front, 1 rear
 
 # Two pressure channels, in column order. Forefoot sits toward the toe edge, heel toward the
 # heel edge, so the riding scenarios load them as front-toe / front-heel.
 #   rf_ohm      feedback resistor (R3 forefoot, R4 heel); 100 kΩ until bench testing re-chooses it
-#   load_share  share of that spot's load the sensor carries, PLACEHOLDER (depends on mounting)
+#   load_share  share of that spot's load the sensor carries. 0.008: fitted to the longboard rides
+#               t3-t6 (sensor in the boot under the insole, no puck; peaks 2-5 N, see data/bench)
 #   fault       "" (none), "unplugged" (open sensor or cable: reads VBIAS) or "short" (top rail)
 [[profile_pcb.channel]]
 name = "forefoot"
 pin = "PA0"
 placement = "front-toe"
-load_share = 0.1
+load_share = 0.008
 fault = ""
 rf_ohm = 100e3
 
@@ -182,7 +184,7 @@ rf_ohm = 100e3
 name = "heel"
 pin = "PA1"
 placement = "front-heel"
-load_share = 0.1
+load_share = 0.008
 fault = ""
 rf_ohm = 100e3
 

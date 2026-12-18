@@ -298,7 +298,7 @@ class PcbBoard:
                   "p1": readings[1][0] if self.n_fsr > 1 else 0,
                   "qw": q[0], "qx": q[1], "qy": q[2], "qz": q[3],
                   "ax": acc[0], "ay": acc[1], "az": acc[2], "gx": gyro[0], "gy": gyro[1], "gz": gyro[2],
-                  "flags": flags, "session": self.session}
+                  "flags": flags, "session": self.session, "unit": self.pc["unit_id"]}
         self.seq = (self.seq + 1) & 0xFFFF
         return sample, events, label
 
@@ -311,7 +311,7 @@ class PcbBoard:
 # ---------------------------------------------------------------------------------------
 
 def pcb_columns(n_fsr, quaternion):
-    cols = ["session", "seq", "t_ms", "roll", "pitch", "yaw"]
+    cols = ["unit", "session", "seq", "t_ms", "roll", "pitch", "yaw"]
     if quaternion:
         cols += ["qw", "qx", "qy", "qz"]
     cols += ["ax", "ay", "az", "gx", "gy", "gz"]
@@ -320,7 +320,7 @@ def pcb_columns(n_fsr, quaternion):
 
 
 def format_row(row, n_fsr, quaternion):
-    out = [str(row["session"]), str(row["seq"]), str(row["t_ms"]),
+    out = [str(row.get("unit", 0)), str(row["session"]), str(row["seq"]), str(row["t_ms"]),
            f"{row['roll']:.2f}", f"{row['pitch']:.2f}", f"{row['yaw']:.2f}"]
     if quaternion:
         out += [f"{row[k]:.4f}" for k in ("qw", "qx", "qy", "qz")]

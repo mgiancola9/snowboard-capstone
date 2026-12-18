@@ -214,16 +214,17 @@ class Packets(unittest.TestCase):
 
     def test_notification_round_trip(self):
         samples = [dict(self.SAMPLE, seq=i) for i in range(7)]
-        payload = bp.pack_notification(300, samples)               # session wraps to 44
+        payload = bp.pack_notification(300, samples, unit=1)       # session wraps to 44
         self.assertEqual(len(payload), bp.HEADER_SIZE + 7 * bp.SAMPLE_SIZE)
         session, back = bp.unpack_notification(payload)
         self.assertEqual(session, 300 & 0xFF)
         self.assertEqual([s["seq"] for s in back], list(range(7)))
-        self.assertEqual(bp.pack_notification(session, back), payload)   # stable once quantized
+        self.assertTrue(all(s["unit"] == 1 for s in back))
+        self.assertEqual(bp.pack_notification(session, back, unit=1), payload)   # stable once quantized
 
     def test_payload_capacity(self):
         self.assertEqual(bp.samples_per_notification(244), 7)
-        self.assertEqual(bp.samples_per_notification(34), 1)
+        self.assertEqual(bp.samples_per_notification(35), 1)
         with self.assertRaises(ValueError):
             bp.samples_per_notification(20)
 
@@ -332,7 +333,7 @@ class SensorAndOutputs(unittest.TestCase):
                 self.assertEqual(pcb.run_log(board(sc), 2, path), 200)
                 with open(path) as f:
                     head = f.readline().strip()
-                self.assertTrue(head.startswith("host_time,session,seq,t_ms"))
+                self.assertTrue(head.startswith("host_time,unit,session,seq,t_ms"))
                 self.assertTrue(head.endswith("event,label"))
 
     def test_profile_selection(self):
@@ -342,6 +343,20 @@ class SensorAndOutputs(unittest.TestCase):
         self.assertEqual(fb.load_config((), ["profile=pcb"])["profile"], "pcb")
         with self.assertRaises(SystemExit):
             fb.load_config((), ["profile=arduino"])
+
+    def test_unit_id_reaches_the_receiver(self):
+        r = rows("still", 1, "profile_pcb.unit_id=1")
+        self.assertTrue(all(x["unit"] == 1 for x in r))
+        with self.assertRaises(SystemExit):
+            cfg("profile_pcb.unit_id=2")
+
+    def test_receiver_tracks_units_separately(self):
+        rx = ble_link.Receiver()
+        s = dict(Packets.SAMPLE, flags=0)
+        rx.receive(bp.pack_notification(0, [dict(s, seq=10)], unit=0))
+        rx.receive(bp.pack_notification(0, [dict(s, seq=500)], unit=1))
+        out = rx.receive(bp.pack_notification(0, [dict(s, seq=11)], unit=0))
+        self.assertEqual(out[0]["event"], "")          # no false gap from the other unit
 
     def test_override_typo_is_an_error(self):
         with self.assertRaises(SystemExit):

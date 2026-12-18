@@ -713,7 +713,7 @@ function parseLog(text) {
     const line = raw.trim();
     if (!line) continue;
     if (line.startsWith("#")) { comments++; continue; }
-    if (/^(host_time|t_ms|session|rx_s),/.test(line)) {
+    if (/^(host_time|t_ms|unit|session|rx_s),/.test(line)) {
       header = line.split(",");
       hasHost = header[0] === "host_time";
       hasLabel = header[header.length - 1] === "label";
@@ -814,6 +814,10 @@ function checkLog(d, cd) {
     const clipped = p.filter((v) => v >= 3150).length / p.length;
     if (clipped > 0.05) flags.push(`${name} sits at the ADC ceiling ${(clipped * 100).toFixed(0)}% of the time: readings there are cut off. A smaller pull-down or less load on the sensor would keep it in range.`);
   });
+  // Today's longboard logs: stretches with the board carried or flipped spoil any riding analysis
+  const tilted = cd.angles[0].filter((r, i) => Math.abs(r) > 45 || Math.abs(cd.angles[1][i]) > 45).length;
+  const tiltedS = tilted * (median || 10) / 1000;
+  if (tiltedS > 2) flags.push(`The board is tilted past 45° for ${tiltedS.toFixed(0)} s (${(tilted / cd.x.length * 100).toFixed(0)}% of the log): carried, flipped or picked up. Trim those stretches before analysing riding.`);
   const amag = cd.accel[3];
   if (amag.length) {
     const m = amag.reduce((s, v) => s + v, 0) / amag.length;
